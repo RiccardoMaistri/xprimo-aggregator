@@ -221,6 +221,10 @@ HTML_PAGE = """<!DOCTYPE html>
 
         /* Top Navigation Bar */
         .topbar {
+            position: sticky;
+            top: 0;
+            z-index: 10;
+            background: var(--bg);
             display: flex;
             align-items: center;
             justify-content: space-between;
