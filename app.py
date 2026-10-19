@@ -938,7 +938,7 @@ async function loadData(force = false, usePrefetch = true) {
         }
 
         // Schedule auto-refresh when TTL expires
-        const remainingTtl = (json.expires_in != null) ? json.expires_in : (json.cache_ttl || 180);
+        const remainingTtl = (json.expires_in != null) ? json.expires_in : (json.cache_ttl || 900);
         scheduleAutoRefresh(remainingTtl);
     } catch (err) {
         document.getElementById('columns-container').innerHTML = '<div class="loading-box" style="color:#ef4444;">Errore di caricamento. Riprova.</div>';
