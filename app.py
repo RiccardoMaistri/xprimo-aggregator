@@ -365,6 +365,33 @@ HTML_PAGE = """<!DOCTYPE html>
             align-items: center;
             gap: 0.4rem;
         }
+        .week-btn {
+            background: var(--surface);
+            border: 1px solid var(--border);
+            color: var(--text-main);
+            padding: 0.35rem 0.65rem;
+            border-radius: 6px;
+            cursor: pointer;
+            font-size: 0.78rem;
+            font-weight: 600;
+            display: inline-flex;
+            align-items: center;
+            gap: 0.35rem;
+            transition: all 0.15s;
+            min-width: 72px;
+            justify-content: center;
+        }
+        .week-btn:hover { background: var(--surface-hover); border-color: #64748b; }
+        .week-btn:active { transform: scale(0.98); }
+        .week-btn-text { display: none; }
+        .week-btn-icon { font-size: 0.85rem; }
+        
+        @media (min-width: 480px) {
+            .week-btn-text { display: inline; }
+        }
+        @media (max-width: 479px) {
+            .week-btn { min-width: 56px; padding: 0.35rem 0.5rem; }
+        }
         .nav-btn {
             background: var(--surface);
             border: 1px solid var(--border);
@@ -709,12 +736,18 @@ HTML_PAGE = """<!DOCTYPE html>
         <div class="brand">🎾 Campi Liberi</div>
 
         <div class="week-nav">
-            <button class="nav-btn" onclick="changeWeek(-1)" title="Settimana precedente">◀</button>
+            <button class="nav-btn week-btn" onclick="changeWeek(-1)" title="Settimana precedente">
+                <span class="week-btn-icon">◀</span>
+                <span class="week-btn-text">Prec.</span>
+            </button>
             <div class="week-label">
                 <span id="week-label">Caricamento...</span>
                 <span class="week-tag" id="week-tag" style="display:none;">Questa sett.</span>
             </div>
-            <button class="nav-btn" onclick="changeWeek(1)" title="Settimana successiva">▶</button>
+            <button class="nav-btn week-btn" onclick="changeWeek(1)" title="Settimana successiva">
+                <span class="week-btn-text">Succ.</span>
+                <span class="week-btn-icon">▶</span>
+            </button>
         </div>
 
         <!-- Filters -->
@@ -744,17 +777,28 @@ let state = {
     weekOffset: 0,
     data: null,
     selectedClub: 'all',
-    timeFilter: 'all'
+    timeFilter: 'all',
+    prefetchCache: {}, // {weekOffset: data}
+    prefetchInFlight: new Set()
 };
 
-async function loadData(force = false) {
+async function loadData(force = false, usePrefetch = true) {
     const btn = document.getElementById('refresh-btn');
     btn.disabled = true;
     btn.innerText = '⏳';
 
     try {
-        const resp = await fetch(`/api/slots?week=${state.weekOffset}` + (force ? '&force=1' : ''));
-        const json = await resp.json();
+        let json;
+        
+        // Use prefetched data if available and not forcing refresh
+        if (usePrefetch && !force && state.prefetchCache[state.weekOffset]) {
+            json = state.prefetchCache[state.weekOffset];
+            delete state.prefetchCache[state.weekOffset]; // consume it
+        } else {
+            const resp = await fetch(`/api/slots?week=${state.weekOffset}` + (force ? '&force=1' : ''));
+            json = await resp.json();
+        }
+        
         state.data = json;
         
         document.getElementById('week-label').innerText = json.week_label;
@@ -769,6 +813,12 @@ async function loadData(force = false) {
         renderClubFilters();
         renderColumns();
         setHeaderVar();
+        
+        // Prefetch adjacent weeks in background
+        if (!force) {
+            prefetchWeek(state.weekOffset - 1);
+            prefetchWeek(state.weekOffset + 1);
+        }
     } catch (err) {
         document.getElementById('columns-container').innerHTML = '<div class="loading-box" style="color:#ef4444;">Errore di caricamento. Riprova.</div>';
     } finally {
@@ -777,10 +827,29 @@ async function loadData(force = false) {
     }
 }
 
+async function prefetchWeek(weekOffset) {
+    // Skip if already cached, in flight, or too far (limit to ±2 weeks)
+    if (Math.abs(weekOffset) > 2) return;
+    if (state.prefetchCache[weekOffset] || state.prefetchInFlight.has(weekOffset)) return;
+    
+    state.prefetchInFlight.add(weekOffset);
+    try {
+        const resp = await fetch(`/api/slots?week=${weekOffset}`, { priority: 'low' });
+        const json = await resp.json();
+        state.prefetchCache[weekOffset] = json;
+    } catch (e) {
+        // Silent fail for prefetch
+    } finally {
+        state.prefetchInFlight.delete(weekOffset);
+    }
+}
+
 function changeWeek(delta) {
-    console.log('changeWeek called with delta:', delta, 'new weekOffset:', state.weekOffset + delta);
-    state.weekOffset += delta;
-    loadData(false);
+    const newOffset = state.weekOffset + delta;
+    // If prefetched, instant switch; otherwise load normally
+    const hasPrefetch = state.prefetchCache[newOffset];
+    state.weekOffset = newOffset;
+    loadData(false, hasPrefetch);
 }
 
 function renderClubFilters() {
@@ -949,8 +1018,34 @@ function setupScrollSync() {
 
 document.addEventListener('DOMContentLoaded', () => {
     setupScrollSync();
+    setupSwipeNav();
     loadData(false);
 });
+
+/* Touch swipe to change week (mobile) */
+function setupSwipeNav() {
+    let startX = 0;
+    let startY = 0;
+    const grid = document.getElementById('columns-container');
+    
+    grid.addEventListener('touchstart', (e) => {
+        startX = e.touches[0].clientX;
+        startY = e.touches[0].clientY;
+    }, { passive: true });
+    
+    grid.addEventListener('touchend', (e) => {
+        if (!startX) return;
+        const dx = e.changedTouches[0].clientX - startX;
+        const dy = e.changedTouches[0].clientY - startY;
+        startX = 0;
+        
+        // Horizontal swipe > 50px, more horizontal than vertical
+        if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+            if (dx < 0) changeWeek(1);   // swipe left -> next week
+            else changeWeek(-1);         // swipe right -> prev week
+        }
+    }, { passive: true });
+}
 </script>
 </body>
 </html>
