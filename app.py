@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Lightweight Web UI & Aggregator for Tennis Courts (xPrimo / Artico).
-Zero DB: in-memory cache, week navigation (prev/next week), standard library http.server.
+Lightweight Minimal Web UI & Aggregator for Tennis Courts (xPrimo / Artico).
+Ultra-minimal multi-column layout (1 column per day), compact headers, zero DB.
 """
 
 import collections
@@ -26,21 +26,24 @@ CLUBS = [
     {
         "id": "ata",
         "name": "ATA Battisti",
-        "color": "#10b981", # emerald
+        "short": "ATA",
+        "color": "#10b981",
         "base_url": "https://www.ataprenota.it/it/prenota/",
         "groups": ["Campi all'aperto", "Campi Indoor"]
     },
     {
         "id": "trento",
-        "name": "Tennis Trento (P.za Venezia)",
-        "color": "#3b82f6", # blue
+        "name": "Tennis Trento",
+        "short": "Trento",
+        "color": "#38bdf8",
         "base_url": "https://www.prenotatennistrento.it/it/prenota/",
         "groups": ["Tennis p.za Venezia"]
     },
     {
         "id": "argentario",
         "name": "GS Argentario",
-        "color": "#f59e0b", # amber
+        "short": "Argentario",
+        "color": "#f59e0b",
         "base_url": "https://primo.gsargentario.it/it/prenota/",
         "groups": ["1. tennis Cognola", "2. tennis Lavis"]
     }
@@ -50,14 +53,11 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 }
 
-# Cache structure: CACHE[week_offset] = {"data": ..., "last_updated": ...}
 CACHE = {}
 CACHE_TTL = 180  # 3 minutes
 
 def get_week_monday_epoch(week_offset=0):
-    """Calcola il timestamp Unix (secondi) del Lunedì a mezzanotte (Europe/Rome) con offset settimanale."""
     now = datetime.now(tz=ROME_TZ)
-    # lunedì della settimana corrente
     monday = now - timedelta(days=now.weekday())
     monday_midnight = monday.replace(hour=0, minute=0, second=0, microsecond=0)
     target_monday = monday_midnight + timedelta(weeks=week_offset)
@@ -66,7 +66,7 @@ def get_week_monday_epoch(week_offset=0):
 def scrape_all_clubs(week_offset=0):
     monday_epoch, target_monday = get_week_monday_epoch(week_offset)
     sunday_midnight = target_monday + timedelta(days=6)
-    week_label = f"Settimana {target_monday.strftime('%d/%m/%Y')} - {sunday_midnight.strftime('%d/%m/%Y')}"
+    week_label = f"{target_monday.strftime('%d/%m')} - {sunday_midnight.strftime('%d/%m/%Y')}"
     
     all_slots = []
     for club in CLUBS:
@@ -115,7 +115,8 @@ def scrape_all_clubs(week_offset=0):
 
                             all_slots.append({
                                 "club_id": club["id"],
-                                "club": club["name"],
+                                "club": club["short"],
+                                "club_full": club["name"],
                                 "club_color": club["color"],
                                 "group": group_name,
                                 "court": cname,
@@ -148,8 +149,8 @@ def scrape_all_clubs(week_offset=0):
         "week_label": week_label,
         "days": sorted_days,
         "total_slots": len(all_slots),
-        "clubs": [{"id": c["id"], "name": c["name"], "color": c["color"]} for c in CLUBS],
-        "updated_at": datetime.now().strftime("%H:%M:%S (%d/%m/%Y)")
+        "clubs": [{"id": c["id"], "name": c["name"], "short": c["short"], "color": c["color"]} for c in CLUBS],
+        "updated_at": datetime.now().strftime("%H:%M:%S")
     }
 
 def get_cached_data(week_offset=0, force=False):
@@ -168,356 +169,285 @@ HTML_PAGE = """<!DOCTYPE html>
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Disponibilità Campi Tennis & Padel</title>
+    <title>Campi Tennis Liberi</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
     <style>
         :root {
-            --bg: #0f172a;
-            --surface: #1e293b;
-            --surface-hover: #334155;
-            --border: #334155;
-            --text-main: #f8fafc;
-            --text-muted: #94a3b8;
-            --primary: #38bdf8;
-            --accent: #22c55e;
+            --bg: #090d16;
+            --surface: #111827;
+            --surface-card: #1f2937;
+            --surface-hover: #374151;
+            --border: #1f2937;
+            --border-subtle: #2d3748;
+            --text-main: #f3f4f6;
+            --text-muted: #9ca3af;
+            --accent: #38bdf8;
         }
         * { box-sizing: border-box; margin: 0; padding: 0; }
         body {
-            font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+            font-family: 'Inter', -apple-system, sans-serif;
             background-color: var(--bg);
             color: var(--text-main);
-            padding: 1.5rem 1rem 3rem;
+            padding: 0.6rem 0.8rem;
             min-height: 100vh;
         }
-        .container { max-width: 1200px; margin: 0 auto; }
-        
-        header {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            flex-wrap: wrap;
-            gap: 1rem;
-            margin-bottom: 1.2rem;
-            padding-bottom: 1rem;
-            border-bottom: 1px solid var(--border);
-        }
-        h1 { font-size: 1.45rem; font-weight: 700; color: #fff; display: flex; align-items: center; gap: 0.5rem; }
-        .meta { font-size: 0.85rem; color: var(--text-muted); }
-        .btn {
-            background: #2563eb;
-            color: #fff;
-            border: none;
-            padding: 0.45rem 0.9rem;
-            border-radius: 8px;
-            font-weight: 600;
-            cursor: pointer;
-            transition: all 0.2s;
-            font-size: 0.85rem;
-            display: inline-flex;
-            align-items: center;
-            gap: 0.4rem;
-        }
-        .btn:hover { background: #1d4ed8; }
-        .btn:disabled { opacity: 0.6; cursor: not-allowed; }
 
-        /* Week Navigation Bar */
-        .week-nav {
+        /* Top Minimal Toolbar */
+        .topbar {
             display: flex;
             align-items: center;
             justify-content: space-between;
-            background: var(--surface);
-            border: 1px solid var(--border);
-            border-radius: 12px;
-            padding: 0.65rem 1rem;
-            margin-bottom: 1rem;
+            gap: 0.75rem;
+            flex-wrap: wrap;
+            padding-bottom: 0.6rem;
+            margin-bottom: 0.6rem;
+            border-bottom: 1px solid var(--border);
+            font-size: 0.82rem;
         }
-        .week-title {
-            font-size: 1rem;
+        .brand {
             font-weight: 700;
             color: #fff;
             display: flex;
             align-items: center;
-            gap: 0.5rem;
+            gap: 0.35rem;
+            font-size: 0.95rem;
         }
-        .week-badge {
-            font-size: 0.75rem;
-            background: rgba(56, 189, 248, 0.2);
-            color: #38bdf8;
-            padding: 0.15rem 0.5rem;
-            border-radius: 6px;
-            font-weight: 600;
+        .week-nav {
+            display: flex;
+            align-items: center;
+            gap: 0.4rem;
         }
         .nav-btn {
-            background: #0f172a;
-            border: 1px solid var(--border);
+            background: var(--surface);
+            border: 1px solid var(--border-subtle);
             color: var(--text-main);
-            padding: 0.45rem 0.85rem;
-            border-radius: 8px;
+            padding: 0.25rem 0.6rem;
+            border-radius: 6px;
             cursor: pointer;
-            font-size: 0.85rem;
+            font-size: 0.78rem;
             font-weight: 600;
-            display: inline-flex;
-            align-items: center;
-            gap: 0.35rem;
             transition: all 0.15s;
         }
         .nav-btn:hover { background: var(--surface-hover); border-color: #64748b; }
-        .nav-btn:disabled { opacity: 0.4; cursor: not-allowed; }
-
-        /* Filters */
-        .filters {
+        .week-label {
+            font-weight: 600;
+            color: #fff;
+            padding: 0.2rem 0.5rem;
             background: var(--surface);
-            border-radius: 12px;
-            padding: 0.85rem 1rem;
-            margin-bottom: 1.2rem;
-            display: flex;
-            flex-wrap: wrap;
-            gap: 1rem;
-            align-items: center;
+            border-radius: 6px;
             border: 1px solid var(--border);
-        }
-        .filter-group { display: flex; align-items: center; gap: 0.5rem; }
-        .filter-label { font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); }
-        .filter-pill {
-            background: #0f172a;
-            border: 1px solid var(--border);
-            color: var(--text-muted);
-            padding: 0.35rem 0.75rem;
-            border-radius: 20px;
             font-size: 0.8rem;
+        }
+
+        .controls {
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+            margin-left: auto;
+        }
+        .filter-pill {
+            background: var(--surface);
+            border: 1px solid var(--border-subtle);
+            color: var(--text-muted);
+            padding: 0.2rem 0.55rem;
+            border-radius: 12px;
+            font-size: 0.74rem;
             cursor: pointer;
-            transition: all 0.2s;
             user-select: none;
+            display: inline-flex;
+            align-items: center;
+            gap: 0.3rem;
+            transition: all 0.15s;
         }
         .filter-pill.active {
-            background: #38bdf8;
-            color: #0f172a;
-            font-weight: 600;
-            border-color: #38bdf8;
-        }
-
-        /* Day Tabs */
-        .day-tabs {
-            display: flex;
-            gap: 0.5rem;
-            overflow-x: auto;
-            padding-bottom: 0.5rem;
-            margin-bottom: 1.2rem;
-            scrollbar-width: thin;
-        }
-        .day-tab {
-            background: var(--surface);
-            border: 1px solid var(--border);
-            color: var(--text-muted);
-            padding: 0.6rem 1.1rem;
-            border-radius: 10px;
-            cursor: pointer;
-            font-weight: 500;
-            font-size: 0.9rem;
-            white-space: nowrap;
-            transition: all 0.2s;
-            display: flex;
-            flex-direction: column;
-            align-items: center;
-            gap: 0.2rem;
-        }
-        .day-tab:hover { background: var(--surface-hover); color: #fff; }
-        .day-tab.active {
             background: #2563eb;
             color: #fff;
             border-color: #3b82f6;
             font-weight: 600;
         }
-        .day-tab .count {
-            font-size: 0.75rem;
-            opacity: 0.85;
-            background: rgba(0,0,0,0.25);
-            padding: 0.1rem 0.4rem;
-            border-radius: 10px;
-        }
-
-        /* Slots Grid */
-        .slots-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
-            gap: 0.85rem;
-        }
-        .slot-card {
-            background: var(--surface);
-            border-radius: 10px;
-            border: 1px solid var(--border);
-            padding: 0.85rem 1rem;
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            transition: transform 0.15s, border-color 0.15s;
-            text-decoration: none;
-            color: inherit;
-        }
-        .slot-card:hover {
-            transform: translateY(-2px);
-            border-color: #64748b;
-            background: var(--surface-hover);
-        }
-        .slot-time {
-            font-size: 1.2rem;
-            font-weight: 700;
-            color: #fff;
-            display: flex;
-            align-items: center;
-            gap: 0.35rem;
-        }
-        .club-tag {
-            display: inline-flex;
-            align-items: center;
-            gap: 0.35rem;
-            font-size: 0.75rem;
-            font-weight: 600;
-            margin-top: 0.25rem;
-        }
         .club-dot {
-            width: 8px;
-            height: 8px;
+            width: 7px;
+            height: 7px;
             border-radius: 50%;
             display: inline-block;
         }
-        .court-title {
-            font-size: 0.85rem;
+
+        /* 7 Columns Day Grid */
+        .days-columns-container {
+            display: grid;
+            grid-template-columns: repeat(7, minmax(140px, 1fr));
+            gap: 0.5rem;
+            overflow-x: auto;
+            align-items: start;
+            padding-bottom: 1rem;
+        }
+        @media (max-width: 1100px) {
+            .days-columns-container {
+                grid-template-columns: repeat(7, 160px);
+            }
+        }
+
+        .day-col {
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+            min-height: calc(100vh - 85px);
+        }
+        .day-header {
+            background: #151e2e;
+            padding: 0.45rem 0.5rem;
+            border-bottom: 1px solid var(--border);
+            text-align: center;
+            position: sticky;
+            top: 0;
+            z-index: 2;
+        }
+        .day-name {
+            font-size: 0.8rem;
+            font-weight: 700;
+            color: #fff;
+            line-height: 1.1;
+        }
+        .day-count {
+            font-size: 0.68rem;
             color: var(--text-muted);
             margin-top: 0.15rem;
         }
-        .book-badge {
-            background: rgba(34, 197, 94, 0.15);
-            color: #4ade80;
-            border: 1px solid rgba(34, 197, 94, 0.3);
-            padding: 0.35rem 0.65rem;
-            border-radius: 6px;
-            font-size: 0.75rem;
-            font-weight: 600;
-            white-space: nowrap;
+
+        .day-slots {
+            padding: 0.4rem;
+            display: flex;
+            flex-direction: column;
+            gap: 0.35rem;
+            flex: 1;
         }
 
-        /* Empty state & Loading */
-        .state-box {
-            text-align: center;
-            padding: 3rem 1rem;
-            background: var(--surface);
-            border-radius: 12px;
-            border: 1px dashed var(--border);
+        /* Compact Slot Item */
+        .slot-item {
+            background: var(--surface-card);
+            border: 1px solid var(--border-subtle);
+            border-radius: 6px;
+            padding: 0.35rem 0.45rem;
+            text-decoration: none;
+            color: inherit;
+            display: flex;
+            flex-direction: column;
+            gap: 0.1rem;
+            transition: all 0.12s ease;
+            position: relative;
+        }
+        .slot-item:hover {
+            background: var(--surface-hover);
+            border-color: #64748b;
+            transform: translateY(-1px);
+        }
+        .slot-top {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        .slot-time {
+            font-size: 0.85rem;
+            font-weight: 700;
+            color: #fff;
+            letter-spacing: -0.02em;
+        }
+        .slot-club {
+            font-size: 0.65rem;
+            font-weight: 700;
+            padding: 0.05rem 0.3rem;
+            border-radius: 4px;
+            text-transform: uppercase;
+        }
+        .slot-court {
+            font-size: 0.7rem;
             color: var(--text-muted);
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            line-height: 1.2;
         }
-        .spinner {
-            border: 3px solid rgba(255,255,255,0.1);
-            border-top: 3px solid #38bdf8;
-            border-radius: 50%;
-            width: 20px;
-            height: 20px;
-            animation: spin 0.8s linear infinite;
-            display: inline-block;
-            vertical-align: middle;
-            margin-right: 0.5rem;
+
+        .empty-day {
+            text-align: center;
+            font-size: 0.72rem;
+            color: #4b5563;
+            padding: 2rem 0.5rem;
         }
-        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+        .loading-box {
+            text-align: center;
+            padding: 4rem 1rem;
+            color: var(--text-muted);
+            font-size: 0.9rem;
+            grid-column: 1 / -1;
+        }
     </style>
 </head>
 <body>
-<div class="container">
-    <header>
-        <div>
-            <h1>🎾 Campi Liberi Aggregati</h1>
-            <div class="meta" id="update-time">Caricamento in corso...</div>
-        </div>
-        <button class="btn" id="refresh-btn" onclick="loadData(true)">🔄 Aggiorna Ora</button>
-    </header>
 
-    <!-- Week Navigation -->
+<!-- Minimal Top Toolbar -->
+<div class="topbar">
+    <div class="brand">🎾 Campi Liberi</div>
+
     <div class="week-nav">
-        <button class="nav-btn" id="prev-week-btn" onclick="changeWeek(-1)">
-            ⬅️ Settimana precedente
-        </button>
-        <div class="week-title">
-            <span id="week-label">Caricamento...</span>
-            <span class="week-badge" id="week-badge"></span>
-        </div>
-        <button class="nav-btn" id="next-week-btn" onclick="changeWeek(1)">
-            Settimana successiva ➡️
-        </button>
+        <button class="nav-btn" onclick="changeWeek(-1)">◀</button>
+        <div class="week-label" id="week-label">...</div>
+        <button class="nav-btn" onclick="changeWeek(1)">▶</button>
     </div>
 
     <!-- Filters -->
-    <div class="filters">
-        <div class="filter-group">
-            <span class="filter-label">Circolo:</span>
-            <div id="club-filters" style="display:flex; gap:0.4rem; flex-wrap:wrap;"></div>
-        </div>
-        <div class="filter-group" style="margin-left:auto;">
-            <span class="filter-label">Fascia:</span>
+    <div class="controls">
+        <div style="display:flex; gap:0.25rem;" id="club-filters"></div>
+        <div style="height:14px; width:1px; background:var(--border-subtle); margin:0 0.2rem;"></div>
+        <div style="display:flex; gap:0.25rem;">
             <div class="filter-pill active" onclick="setTimeFilter('all', this)">Tutti</div>
-            <div class="filter-pill" onclick="setTimeFilter('lunch', this)">12:00 - 14:30</div>
-            <div class="filter-pill" onclick="setTimeFilter('evening', this)">Dalle 18:00</div>
+            <div class="filter-pill" onclick="setTimeFilter('lunch', this)">12-14</div>
+            <div class="filter-pill" onclick="setTimeFilter('evening', this)">18+</div>
         </div>
+        <button class="nav-btn" id="refresh-btn" onclick="loadData(true)" title="Forza ricarica">🔄</button>
     </div>
+</div>
 
-    <!-- Day Selector Tabs -->
-    <div class="day-tabs" id="day-tabs"></div>
-
-    <!-- Free Slots Grid -->
-    <div id="slots-container">
-        <div class="state-box">
-            <div class="spinner"></div> Recupero disponibilità dai circoli...
-        </div>
-    </div>
+<!-- 7 Day Columns -->
+<div class="days-columns-container" id="columns-container">
+    <div class="loading-box">Scansione disponibilità dai circoli...</div>
 </div>
 
 <script>
 let state = {
     weekOffset: 0,
     data: null,
-    selectedDayIndex: 0,
     selectedClub: 'all',
     timeFilter: 'all'
 };
 
 async function loadData(force = false) {
     const btn = document.getElementById('refresh-btn');
-    const container = document.getElementById('slots-container');
     btn.disabled = true;
-    container.innerHTML = '<div class="state-box"><div class="spinner"></div> Scansione settimana dai circoli in corso...</div>';
+    btn.innerText = '⏳';
 
     try {
         const resp = await fetch(`/api/slots?week=${state.weekOffset}` + (force ? '&force=1' : ''));
         const json = await resp.json();
         state.data = json;
         
-        // Update week navigation labels
-        document.getElementById('week-label').innerText = json.week_label;
-        const badge = document.getElementById('week-badge');
-        if (state.weekOffset === 0) {
-            badge.innerText = 'Settimana Corrente';
-            badge.style.display = 'inline-block';
-        } else if (state.weekOffset > 0) {
-            badge.innerText = `+${state.weekOffset} sett.`;
-            badge.style.display = 'inline-block';
-        } else {
-            badge.innerText = `${state.weekOffset} sett.`;
-            badge.style.display = 'inline-block';
-        }
-
-        document.getElementById('update-time').innerText = `Aggiornato alle ${json.updated_at} • ${json.total_slots} slot liberi totali`;
+        document.getElementById('week-label').innerText = json.week_label + (state.weekOffset === 0 ? ' (Corrente)' : '');
         renderClubFilters();
-        renderDays();
-        renderSlots();
+        renderColumns();
     } catch (err) {
-        container.innerHTML = '<div class="state-box" style="color:#ef4444;">Errore nel caricamento. Riprova.</div>';
+        document.getElementById('columns-container').innerHTML = '<div class="loading-box" style="color:#ef4444;">Errore di caricamento. Riprova.</div>';
     } finally {
         btn.disabled = false;
+        btn.innerText = '🔄';
     }
 }
 
 function changeWeek(delta) {
     state.weekOffset += delta;
-    state.selectedDayIndex = 0; // reset to Monday
     loadData(false);
 }
 
@@ -526,7 +456,7 @@ function renderClubFilters() {
     let html = `<div class="filter-pill ${state.selectedClub === 'all' ? 'active' : ''}" onclick="setClubFilter('all', this)">Tutti</div>`;
     for (const c of state.data.clubs) {
         html += `<div class="filter-pill ${state.selectedClub === c.id ? 'active' : ''}" onclick="setClubFilter('${c.id}', this)">
-            <span class="club-dot" style="background:${c.color};"></span> ${c.name}
+            <span class="club-dot" style="background:${c.color};"></span>${c.short}
         </div>`;
     }
     cont.innerHTML = html;
@@ -536,16 +466,14 @@ function setClubFilter(clubId, el) {
     state.selectedClub = clubId;
     document.querySelectorAll('#club-filters .filter-pill').forEach(p => p.classList.remove('active'));
     el.classList.add('active');
-    renderDays();
-    renderSlots();
+    renderColumns();
 }
 
 function setTimeFilter(filter, el) {
     state.timeFilter = filter;
     el.parentElement.querySelectorAll('.filter-pill').forEach(p => p.classList.remove('active'));
     el.classList.add('active');
-    renderDays();
-    renderSlots();
+    renderColumns();
 }
 
 function getFilteredSlots(daySlots) {
@@ -562,60 +490,53 @@ function getFilteredSlots(daySlots) {
     });
 }
 
-function renderDays() {
-    const cont = document.getElementById('day-tabs');
-    if (!state.data.days.length) { cont.innerHTML = ''; return; }
+function renderColumns() {
+    const cont = document.getElementById('columns-container');
+    if (!state.data || !state.data.days.length) {
+        cont.innerHTML = '<div class="loading-box">Nessuna disponibilità trovata.</div>';
+        return;
+    }
 
     let html = '';
-    state.data.days.forEach((d, idx) => {
-        const filteredCount = getFilteredSlots(d.slots).length;
-        const isActive = idx === state.selectedDayIndex;
+    for (const d of state.data.days) {
+        const slots = getFilteredSlots(d.slots);
+        
+        // Compact title: e.g. "Lun 19 Ott"
+        let shortDay = d.day.replace('Lunedì', 'Lun').replace('Martedì', 'Mar')
+                            .replace('Mercoledì', 'Mer').replace('Giovedì', 'Gio')
+                            .replace('Venerdì', 'Ven').replace('Sabato', 'Sab')
+                            .replace('Domenica', 'Dom');
+
         html += `
-        <div class="day-tab ${isActive ? 'active' : ''}" onclick="selectDay(${idx})">
-            <span>${d.day}</span>
-            <span class="count">${filteredCount} liberi</span>
-        </div>`;
-    });
-    cont.innerHTML = html;
-}
-
-function selectDay(idx) {
-    state.selectedDayIndex = idx;
-    renderDays();
-    renderSlots();
-}
-
-function renderSlots() {
-    const cont = document.getElementById('slots-container');
-    if (!state.data.days.length || !state.data.days[state.selectedDayIndex]) {
-        cont.innerHTML = '<div class="state-box">Nessuna disponibilità trovata per questa settimana.</div>';
-        return;
-    }
-
-    const currentDay = state.data.days[state.selectedDayIndex];
-    const slots = getFilteredSlots(currentDay.slots);
-
-    if (!slots.length) {
-        cont.innerHTML = `<div class="state-box">Nessun campo libero trovato per <strong>${currentDay.day}</strong> con i filtri selezionati.</div>`;
-        return;
-    }
-
-    let html = '<div class="slots-grid">';
-    for (const s of slots) {
-        html += `
-        <a class="slot-card" href="${s.booking_url}" target="_blank" rel="noopener">
-            <div>
-                <div class="slot-time">⏰ ${s.time}</div>
-                <div class="club-tag" style="color: ${s.club_color};">
-                    <span class="club-dot" style="background: ${s.club_color};"></span>
-                    ${s.club}
-                </div>
-                <div class="court-title">${s.court} • <small>${s.group}</small></div>
+        <div class="day-col">
+            <div class="day-header">
+                <div class="day-name">${shortDay}</div>
+                <div class="day-count">${slots.length} liberi</div>
             </div>
-            <div class="book-badge">Libero ↗</div>
-        </a>`;
+            <div class="day-slots">`;
+
+        if (!slots.length) {
+            html += `<div class="empty-day">Nessun campo</div>`;
+        } else {
+            for (const s of slots) {
+                html += `
+                <a class="slot-item" href="${s.booking_url}" target="_blank" rel="noopener" title="${s.club_full} - ${s.court} (${s.group})">
+                    <div class="slot-top">
+                        <span class="slot-time">${s.time}</span>
+                        <span class="slot-club" style="background:${s.club_color}22; color:${s.club_color}; border:1px solid ${s.club_color}44;">
+                            ${s.club}
+                        </span>
+                    </div>
+                    <div class="slot-court">${s.court}</div>
+                </a>`;
+            }
+        }
+
+        html += `
+            </div>
+        </div>`;
     }
-    html += '</div>';
+
     cont.innerHTML = html;
 }
 
@@ -658,7 +579,7 @@ def run_server(port=8080):
     server_address = ("", port)
     socketserver.TCPServer.allow_reuse_address = True
     with socketserver.TCPServer(server_address, SimpleAggregatorHandler) as httpd:
-        logging.info(f"🎾 Tennis Aggregator UI avviato su http://localhost:{port}")
+        logging.info(f"🎾 Tennis Aggregator Minimal UI avviato su http://localhost:{port}")
         httpd.serve_forever()
 
 if __name__ == "__main__":
