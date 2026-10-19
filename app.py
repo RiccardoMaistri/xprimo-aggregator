@@ -194,7 +194,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Disponibilità Campi Tennis & Padel</title>
+    <title>Disponibilità xPrimo Aggregator & Padel</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
     <style>
@@ -637,7 +637,7 @@ def run_server(port=8080):
     server_address = ("", port)
     socketserver.TCPServer.allow_reuse_address = True
     with socketserver.TCPServer(server_address, SimpleAggregatorHandler) as httpd:
-        logging.info(f"🎾 Tennis Aggregator avviato su http://localhost:{port}")
+        logging.info(f"🎾 xPrimo Aggregator avviato su http://localhost:{port}")
         httpd.serve_forever()
 
 if __name__ == "__main__":

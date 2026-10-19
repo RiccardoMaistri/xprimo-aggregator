@@ -1,4 +1,4 @@
-# Tennis & Sport Courts Aggregator (xPrimo / Artico)
+# xPrimo Aggregator (xPrimo / Artico)
 
 Questo repository raccoglie l'analisi tecnica, l'architettura e il codice per aggregare in un'unica interfaccia la disponibilità dei campi da tennis, padel, squash e altri sport dai circoli che utilizzano la piattaforma di prenotazione **Artico / xPrimo** (come ATA Battisti Trento, Tennis Club Trento Piazza Venezia, GS Argentario Cognola/Lavis e molti altri).
 
