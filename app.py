@@ -59,7 +59,7 @@ HEADERS = {
 CLUB_CACHE = {}  # {(club_id, week_offset): {"slots": [...], "last_updated": ts, "etag": str, "status": "fresh|stale|fetching"}}
 CACHE_TTL = 180  # 3 minutes - fresh
 STALE_TTL = 600  # 10 minutes - serve stale while background refresh
-CACHE_LOCK = threading.Lock()
+CACHE_LOCK = threading.RLock()
 WEEK_LAST_ACCESSED = {}  # {week_offset: timestamp}
 
 def get_club_cache_key(club_id, week_offset):
@@ -274,7 +274,10 @@ def scrape_all_clubs(week_offset=0, force=False):
                 with CACHE_LOCK:
                     entry = CLUB_CACHE.get(key)
                     if not entry or entry.get("status") != "fetching":
-                        mark_club_fetching(club["id"], week_offset)
+                        if key in CLUB_CACHE:
+                            CLUB_CACHE[key]["status"] = "fetching"
+                        else:
+                            CLUB_CACHE[key] = {"status": "fetching", "last_updated": 0, "slots": []}
                         threading.Thread(target=refresh_club_async, args=(club["id"], week_offset), daemon=True).start()
                 continue
         clubs_to_fetch_sync.append(club)
@@ -402,7 +405,10 @@ def background_refresh_loop():
                         )
                         is_fetching = entry and entry.get("status") == "fetching"
                         if is_expired and not is_fetching:
-                            mark_club_fetching(club["id"], week_offset)
+                            if key in CLUB_CACHE:
+                                CLUB_CACHE[key]["status"] = "fetching"
+                            else:
+                                CLUB_CACHE[key] = {"status": "fetching", "last_updated": 0, "slots": []}
                             should_refresh = True
                         else:
                             should_refresh = False
