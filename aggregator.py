@@ -42,44 +42,49 @@ def fetch_group_free_slots(session, club, group_name, index_url):
     soup = BeautifulSoup(resp.text, "html.parser")
     
     # Scopri tutti i campi disponibili nel gruppo
-    courts = []
+    court_map = {}  # court_id -> (clean_name, court_full)
     for a in soup.find_all("a"):
         href = a.get("href", "")
         if "filter_pcampo_id" in href:
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
             cid = qs.get("filter_pcampo_id", [None])[0]
-            courts.append((a.get_text(strip=True), cid))
-            
-    logging.info(f"[{club['name']} | {group_name}] Trovati {len(courts)} campi: {[c[0] for c in courts]}")
-    
-    slots = []
-    # Per ciascun campo, estrai gli slot liberi
-    for cname, cid in courts:
-        court_url = club["base_url"] + f"?_a=primopob.prenota_week&filter_pcampo_id={cid}"
-        rc = session.get(court_url, headers={"Referer": index_url})
-        sc = BeautifulSoup(rc.text, "html.parser")
-        
-        for col in sc.find_all("td", class_="cal_td"):
-            dow = col.find("div", class_="cal_dow")
-            day_text = dow.get_text(separator=" ", strip=True) if dow else ""
-            
-            for slot in col.find_all("div", class_="slot_ready"):
-                ora_el = slot.find("div", class_="slot_ora")
-                if not ora_el:
-                    continue
-                time_str = ora_el.get_text(strip=True)
-                epoch = slot.get("data-filter_epoch", "")
+            cname = a.get_text(strip=True)
+            if cid and cid not in court_map:
+                court_map[cid] = cname
                 
-                slots.append({
-                    "club": club["name"],
-                    "group": group_name,
-                    "court": cname,
-                    "court_id": cid,
-                    "day": day_text,
-                    "time": time_str,
-                    "epoch": epoch,
-                    "booking_url": court_url
-                })
+    logging.info(f"[{club['name']} | {group_name}] Trovati {len(court_map)} campi: {list(court_map.values())}")
+
+    # Parse ALL slots directly from the group page (no per-court requests!)
+    # The group page already contains all courts' availability
+    slots = []
+    for col in soup.find_all("td", class_="cal_td"):
+        dow = col.find("div", class_="cal_dow")
+        day_text = dow.get_text(separator=" ", strip=True) if dow else ""
+        
+        for slot in col.find_all("div", class_="slot_ready"):
+            ora_el = slot.find("div", class_="slot_ora")
+            if not ora_el:
+                continue
+            time_str = ora_el.get_text(strip=True)
+            epoch = slot.get("data-filter_epoch", "")
+            
+            # Determine court_id from slot or fallback
+            court_id = slot.get("data-pcampo_id") or slot.get("data-campo_id")
+            if not court_id and court_map:
+                court_id = list(court_map.keys())[0]
+            
+            court_full = court_map.get(court_id, "")
+            
+            slots.append({
+                "club": club["name"],
+                "group": group_name,
+                "court": court_full,
+                "court_id": court_id or "",
+                "day": day_text,
+                "time": time_str,
+                "epoch": epoch,
+                "booking_url": club["base_url"] + f"?_a=primopob.prenota_week&filter_pcampo_id={court_id}" if court_id else group_url
+            })
     return slots
 
 def fetch_club_free_slots(club):
