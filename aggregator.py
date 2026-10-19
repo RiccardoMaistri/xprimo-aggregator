@@ -17,12 +17,17 @@ CLUBS = [
     {
         "name": "ATA Battisti",
         "base_url": "https://www.ataprenota.it/it/prenota/",
-        "group": "Campi all'aperto"
+        "groups": ["Campi all'aperto", "Campi Indoor"]
     },
     {
         "name": "Tennis Trento (P.za Venezia)",
         "base_url": "https://www.prenotatennistrento.it/it/prenota/",
-        "group": "Tennis p.za Venezia"
+        "groups": ["Tennis p.za Venezia"]
+    },
+    {
+        "name": "GS Argentario",
+        "base_url": "https://primo.gsargentario.it/it/prenota/",
+        "groups": ["1. tennis Cognola", "2. tennis Lavis"]
     }
 ]
 
@@ -30,20 +35,9 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 }
 
-def fetch_club_free_slots(club):
-    """
-    Recupera gli slot liberi per il circolo e gruppo specificato.
-    """
-    session = requests.Session()
-    session.headers.update(HEADERS)
-    
-    # 1. Inizializza sessione PHP
-    index_url = club["base_url"] + "?_a=primopob.prenota_index"
-    logging.info(f"Inizializzazione sessione per {club['name']}...")
-    session.get(index_url)
-    
-    # 2. Ottieni la pagina del gruppo con l'header Referer richiesto da xPrimo
-    group_url = club["base_url"] + "?_a=primopob.prenota_week&filter_raggruppo=" + urllib.parse.quote_plus(club["group"])
+def fetch_group_free_slots(session, club, group_name, index_url):
+    """Recupera gli slot liberi per uno specifico raggruppamento di campi."""
+    group_url = club["base_url"] + "?_a=primopob.prenota_week&filter_raggruppo=" + urllib.parse.quote_plus(group_name)
     resp = session.get(group_url, headers={"Referer": index_url})
     soup = BeautifulSoup(resp.text, "html.parser")
     
@@ -56,10 +50,10 @@ def fetch_club_free_slots(club):
             cid = qs.get("filter_pcampo_id", [None])[0]
             courts.append((a.get_text(strip=True), cid))
             
-    logging.info(f"[{club['name']}] Trovati {len(courts)} campi: {[c[0] for c in courts]}")
+    logging.info(f"[{club['name']} | {group_name}] Trovati {len(courts)} campi: {[c[0] for c in courts]}")
     
-    free_slots = []
-    # 3. Per ciascun campo, estrai gli slot liberi
+    slots = []
+    # Per ciascun campo, estrai gli slot liberi
     for cname, cid in courts:
         court_url = club["base_url"] + f"?_a=primopob.prenota_week&filter_pcampo_id={cid}"
         rc = session.get(court_url, headers={"Referer": index_url})
@@ -76,8 +70,9 @@ def fetch_club_free_slots(club):
                 time_str = ora_el.get_text(strip=True)
                 epoch = slot.get("data-filter_epoch", "")
                 
-                free_slots.append({
+                slots.append({
                     "club": club["name"],
+                    "group": group_name,
                     "court": cname,
                     "court_id": cid,
                     "day": day_text,
@@ -85,22 +80,40 @@ def fetch_club_free_slots(club):
                     "epoch": epoch,
                     "booking_url": court_url
                 })
-                
-    return free_slots
+    return slots
+
+def fetch_club_free_slots(club):
+    """Inizializza la sessione ed estrae gli slot per tutti i gruppi configurati."""
+    session = requests.Session()
+    session.headers.update(HEADERS)
+    
+    index_url = club["base_url"] + "?_a=primopob.prenota_index"
+    logging.info(f"Inizializzazione sessione per {club['name']}...")
+    session.get(index_url)
+    
+    all_club_slots = []
+    for group_name in club.get("groups", []):
+        try:
+            group_slots = fetch_group_free_slots(session, club, group_name, index_url)
+            all_club_slots.extend(group_slots)
+        except Exception as e:
+            logging.error(f"Errore su {club['name']} - {group_name}: {e}")
+            
+    return all_club_slots
 
 def main():
     all_slots = []
     for club in CLUBS:
         try:
             slots = fetch_club_free_slots(club)
-            logging.info(f"[{club['name']}] Recuperati {len(slots)} slot liberi.")
+            logging.info(f"[{club['name']}] Totale slot liberi: {len(slots)}.")
             all_slots.extend(slots)
         except Exception as e:
             logging.error(f"Errore su {club['name']}: {e}")
             
-    print(f"\n{'='*60}")
-    print(f"TOTALE SLOT LIBERI AGGREGATI: {len(all_slots)}")
-    print(f"{'='*60}\n")
+    print(f"\n{'='*70}")
+    print(f"TOTALE SLOT LIBERI AGGREGATI TRA TUTTI I CIRCOLI: {len(all_slots)}")
+    print(f"{'='*70}\n")
     
     # Raggruppa per giorno
     by_day = collections.defaultdict(list)
@@ -108,12 +121,12 @@ def main():
         by_day[slot["day"]].append(slot)
         
     for day, slots in by_day.items():
-        print(f"\n📅 {day} ({len(slots)} disponibilità):")
-        # Mostra i primi 5 slot per brevità
-        for s in slots[:5]:
-            print(f"   🎾 [{s['club']}] {s['court']} ore {s['time']} -> {s['booking_url']}")
-        if len(slots) > 5:
-            print(f"   ... e altri {len(slots) - 5} slot.")
+        print(f"\n📅 {day} ({len(slots)} disponibilità totali):")
+        # Mostra i primi 6 slot a titolo di esempio
+        for s in slots[:6]:
+            print(f"   🎾 [{s['club']}] {s['court']} ({s['group']}) ore {s['time']} -> {s['booking_url']}")
+        if len(slots) > 6:
+            print(f"   ... e altri {len(slots) - 6} slot liberi.")
 
 if __name__ == "__main__":
     main()

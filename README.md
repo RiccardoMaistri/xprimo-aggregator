@@ -1,18 +1,18 @@
 # Tennis & Sport Courts Aggregator (xPrimo / Artico)
 
-Questo repository raccoglie l'analisi tecnica, l'architettura e il codice per aggregare in un'unica interfaccia la disponibilità dei campi da tennis, padel e altri sport dai circoli che utilizzano la piattaforma di prenotazione **Artico / xPrimo** (come ATA Battisti Trento, Tennis Club Trento Piazza Venezia e molti altri).
+Questo repository raccoglie l'analisi tecnica, l'architettura e il codice per aggregare in un'unica interfaccia la disponibilità dei campi da tennis, padel, squash e altri sport dai circoli che utilizzano la piattaforma di prenotazione **Artico / xPrimo** (come ATA Battisti Trento, Tennis Club Trento Piazza Venezia, GS Argentario Cognola/Lavis e molti altri).
 
 ---
 
 ## 1. Analisi Tecnica della Piattaforma (xPrimo / Artico)
 
-Tutti i siti in esame (es. `https://www.ataprenota.it/it/prenota/`, `https://www.prenotatennistrento.it/it/prenota/`) utilizzano il medesimo software per la gestione delle prenotazioni sportive: **Artico 8.6.x / xPrimo 9.8.x** (sviluppato da Webtonic).
+Tutti i siti in esame (es. `https://www.ataprenota.it/it/prenota/`, `https://www.prenotatennistrento.it/it/prenota/`, `https://primo.gsargentario.it/it/prenota/`) utilizzano il medesimo software per la gestione delle prenotazioni sportive: **Artico 8.6.x / xPrimo 9.8.x** (sviluppato da Webtonic).
 
 ### Endpoint Chiave
 
 | URL / Parametro | Funzione | Autenticazione | Note Tecniche |
 | :--- | :--- | :--- | :--- |
-| `?_a=primopob.prenota_index` | Pagina iniziale prenotazioni | **Nessuna** | Inizializza il cookie di sessione PHP (`PHPSESSID`). Mostra le categorie/raggruppamenti del circolo (es. *Campi all'aperto*, *Campi indoor*, *Padel*). |
+| `?_a=primopob.prenota_index` | Pagina iniziale prenotazioni | **Nessuna** | Inizializza il cookie di sessione PHP (`PHPSESSID`). Mostra le categorie/raggruppamenti del circolo (es. *Campi all'aperto*, *Campi indoor*, *Padel*, *Squash*). |
 | `?_a=primopob.prenota_week` | **Disponibilità settimanale (Pubblica)** | **Nessuna** | Mostra la griglia degli slot liberi e occupati per la settimana corrente o successiva. <br/>**Vincolo fondamentale:** Il server richiede un cookie di sessione valido e l'header HTTP `Referer: ...?_a=primopob.prenota_index`. Se chiamato senza Referer, risponde con `OK` vuoto. |
 | `?_a=primopob.info_calendar3` | Calendario completo soci | **Richiede PIN + Password** | Mostra il calendario generale con nomi dei prenotanti e dettagli. Se non loggati, reindirizza al form di login con PIN a 6 cifre e password. |
 
@@ -26,7 +26,6 @@ Nell'endpoint `_a=primopob.prenota_week`:
    I link di navigazione tra i campi contengono il parametro `filter_pcampo_id`:
    ```html
    <a href="https://www.ataprenota.it/it/prenota/?_a=primopob.prenota_week&filter_pcampo_id=2355&filter_epoch=1792401699">Campo 01</a>
-   <a href="https://www.ataprenota.it/it/prenota/?_a=primopob.prenota_week&filter_pcampo_id=2357&filter_epoch=1792401699">Campo 02</a>
    ```
 
 2. **Colonne dei Giorni**:
@@ -47,23 +46,33 @@ Nell'endpoint `_a=primopob.prenota_week`:
 
 ---
 
-## 3. Architettura dell'Aggregatore
+## 3. Circoli Supportati e Configurazione
+
+| Circolo | Base URL | Gruppi di Campi | Campi Noti |
+| :--- | :--- | :--- | :--- |
+| **ATA Battisti Trento** | `https://www.ataprenota.it/it/prenota/` | `Campi all'aperto`, `Campi Indoor`, `Pickleball all'aperto`, `Padel indoor` | 2355 (C01), 2357 (C02), 2359 (C03), 2365 (C09), 2366 (C10)... |
+| **Tennis Club Trento** | `https://www.prenotatennistrento.it/it/prenota/` | `Tennis p.za Venezia` | 2014 (C1), 2016 (C2), 2017 (C3), 2018 (C4) |
+| **GS Argentario** | `https://primo.gsargentario.it/it/prenota/` | `1. tennis Cognola`, `2. tennis Lavis`, `3. squash Cognola`, `4. pickleball Cognola` | Cognola: 1 (C1), 2 (C2), 3 (C3 Scoperto), 20 (C4) |
+
+---
+
+## 4. Architettura dell'Aggregatore
 
 ```text
   [ Utente / Web Browser / Kiosk ]
                 │
                 ▼ (Richiesta disponibilità)
   [ Backend Aggregator (API FastAPI / Go) ]
-        │                       │
-        ▼                       ▼
- [ Circolo 1: ATA ]    [ Circolo 2: Tennis Trento ]  ... [ Altri Circoli xPrimo ]
- (con Sessione+Referer) (con Sessione+Referer)
-        │                       │
-        └───────────┬───────────┘
-                    ▼
-     [ Parsing nodi .slot_ready ]
-                    ▼
-     [ JSON Normalizzato & Cache ]
+        │                       │                       │
+        ▼                       ▼                       ▼
+ [ Circolo 1: ATA ]    [ Circolo 2: Tennis Trento ]   [ Circolo 3: GS Argentario ]
+ (con Sessione+Referer) (con Sessione+Referer)        (con Sessione+Referer)
+        │                       │                       │
+        └───────────────────────┼───────────────────────┘
+                                ▼
+                   [ Parsing nodi .slot_ready ]
+                                ▼
+                   [ JSON Normalizzato & Cache ]
 ```
 
 ### Flusso di Scraping
@@ -71,16 +80,6 @@ Nell'endpoint `_a=primopob.prenota_week`:
 2. **Discovery Campi**: Effettuare una `GET` su `?_a=primopob.prenota_week&filter_raggruppo=<RAGGRUPPO>` con header `Referer` impostato all'index. Estrarre tutti i link con `filter_pcampo_id`.
 3. **Estrazione Slot**: Per ciascun `filter_pcampo_id`, scaricare il calendario ed estrarre i nodi `.slot_ready`.
 4. **Caching**: Mantenere i risultati in cache per 2-5 minuti per garantire risposte istantanee alla UI e non sovraccaricare i server dei circoli.
-
----
-
-## 4. Circoli Configurai di Esempio
-
-| Circolo | Base URL | Gruppo Esempio | ID Campi Noti |
-| :--- | :--- | :--- | :--- |
-| **ATA Battisti Trento** | `https://www.ataprenota.it/it/prenota/` | `Campi all'aperto` | 2355 (C01), 2357 (C02), 2359 (C03), 2365 (C09), 2366 (C10) |
-| **ATA Battisti Trento** | `https://www.ataprenota.it/it/prenota/` | `Campi Indoor` | Campi coperti |
-| **Tennis Club Trento** | `https://www.prenotatennistrento.it/it/prenota/` | `Tennis p.za Venezia` | 2014 (C1), 2016 (C2), 2017 (C3), 2018 (C4) |
 
 ---
 
