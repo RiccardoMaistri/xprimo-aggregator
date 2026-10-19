@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Lightweight Web UI & Aggregator for Tennis Courts (xPrimo / Artico).
-Zero DB: in-memory cache, standard library http.server + minimal modern single-page UI.
+Zero DB: in-memory cache, week navigation (prev/next week), standard library http.server.
 """
 
 import collections
@@ -12,12 +12,15 @@ import socketserver
 import threading
 import time
 import urllib.parse
-from datetime import datetime
+from datetime import datetime, timedelta
+import zoneinfo
 
 import requests
 from bs4 import BeautifulSoup
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+
+ROME_TZ = zoneinfo.ZoneInfo("Europe/Rome")
 
 CLUBS = [
     {
@@ -47,14 +50,24 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 }
 
-CACHE = {
-    "data": None,
-    "last_updated": 0,
-    "is_loading": False
-}
+# Cache structure: CACHE[week_offset] = {"data": ..., "last_updated": ...}
+CACHE = {}
 CACHE_TTL = 180  # 3 minutes
 
-def scrape_all_clubs():
+def get_week_monday_epoch(week_offset=0):
+    """Calcola il timestamp Unix (secondi) del Lunedì a mezzanotte (Europe/Rome) con offset settimanale."""
+    now = datetime.now(tz=ROME_TZ)
+    # lunedì della settimana corrente
+    monday = now - timedelta(days=now.weekday())
+    monday_midnight = monday.replace(hour=0, minute=0, second=0, microsecond=0)
+    target_monday = monday_midnight + timedelta(weeks=week_offset)
+    return int(target_monday.timestamp()), target_monday
+
+def scrape_all_clubs(week_offset=0):
+    monday_epoch, target_monday = get_week_monday_epoch(week_offset)
+    sunday_midnight = target_monday + timedelta(days=6)
+    week_label = f"Settimana {target_monday.strftime('%d/%m/%Y')} - {sunday_midnight.strftime('%d/%m/%Y')}"
+    
     all_slots = []
     for club in CLUBS:
         try:
@@ -64,7 +77,12 @@ def scrape_all_clubs():
             session.get(index_url, timeout=10)
 
             for group_name in club["groups"]:
-                group_url = club["base_url"] + "?_a=primopob.prenota_week&filter_raggruppo=" + urllib.parse.quote_plus(group_name)
+                group_url = (
+                    club["base_url"]
+                    + "?_a=primopob.prenota_week"
+                    + "&filter_raggruppo=" + urllib.parse.quote_plus(group_name)
+                    + f"&filter_epoch={monday_epoch}"
+                )
                 resp = session.get(group_url, headers={"Referer": index_url}, timeout=10)
                 soup = BeautifulSoup(resp.text, "html.parser")
 
@@ -77,7 +95,10 @@ def scrape_all_clubs():
                         courts.append((a.get_text(strip=True), cid))
 
                 for cname, cid in courts:
-                    court_url = club["base_url"] + f"?_a=primopob.prenota_week&filter_pcampo_id={cid}"
+                    court_url = (
+                        club["base_url"]
+                        + f"?_a=primopob.prenota_week&filter_pcampo_id={cid}&filter_epoch={monday_epoch}"
+                    )
                     rc = session.get(court_url, headers={"Referer": index_url}, timeout=10)
                     sc = BeautifulSoup(rc.text, "html.parser")
 
@@ -105,10 +126,8 @@ def scrape_all_clubs():
                                 "booking_url": court_url
                             })
         except Exception as e:
-            logging.error(f"Errore scraping {club['name']}: {e}")
+            logging.error(f"Errore scraping {club['name']} (week_offset={week_offset}): {e}")
 
-    # Organizza i dati per giorno
-    # Ordina per epoch e per ora
     days_map = collections.OrderedDict()
     for s in all_slots:
         day_key = s["day"]
@@ -120,24 +139,29 @@ def scrape_all_clubs():
             }
         days_map[day_key]["slots"].append(s)
 
-    # Ordina i giorni per epoch
     sorted_days = sorted(days_map.values(), key=lambda d: d["epoch"])
     for d in sorted_days:
         d["slots"].sort(key=lambda x: (x["time"], x["club"], x["court"]))
 
     return {
+        "week_offset": week_offset,
+        "week_label": week_label,
         "days": sorted_days,
         "total_slots": len(all_slots),
         "clubs": [{"id": c["id"], "name": c["name"], "color": c["color"]} for c in CLUBS],
         "updated_at": datetime.now().strftime("%H:%M:%S (%d/%m/%Y)")
     }
 
-def get_cached_data(force=False):
+def get_cached_data(week_offset=0, force=False):
     now = time.time()
-    if force or CACHE["data"] is None or (now - CACHE["last_updated"] > CACHE_TTL):
-        CACHE["data"] = scrape_all_clubs()
-        CACHE["last_updated"] = now
-    return CACHE["data"]
+    cached = CACHE.get(week_offset)
+    if force or cached is None or (now - cached["last_updated"] > CACHE_TTL):
+        data = scrape_all_clubs(week_offset)
+        CACHE[week_offset] = {
+            "data": data,
+            "last_updated": now
+        }
+    return CACHE[week_offset]["data"]
 
 HTML_PAGE = """<!DOCTYPE html>
 <html lang="it">
@@ -174,32 +198,79 @@ HTML_PAGE = """<!DOCTYPE html>
             align-items: center;
             flex-wrap: wrap;
             gap: 1rem;
-            margin-bottom: 1.5rem;
+            margin-bottom: 1.2rem;
             padding-bottom: 1rem;
             border-bottom: 1px solid var(--border);
         }
-        h1 { font-size: 1.5rem; font-weight: 700; color: #fff; display: flex; align-items: center; gap: 0.5rem; }
+        h1 { font-size: 1.45rem; font-weight: 700; color: #fff; display: flex; align-items: center; gap: 0.5rem; }
         .meta { font-size: 0.85rem; color: var(--text-muted); }
         .btn {
             background: #2563eb;
             color: #fff;
             border: none;
-            padding: 0.5rem 1rem;
+            padding: 0.45rem 0.9rem;
             border-radius: 8px;
             font-weight: 600;
             cursor: pointer;
             transition: all 0.2s;
             font-size: 0.85rem;
+            display: inline-flex;
+            align-items: center;
+            gap: 0.4rem;
         }
         .btn:hover { background: #1d4ed8; }
         .btn:disabled { opacity: 0.6; cursor: not-allowed; }
+
+        /* Week Navigation Bar */
+        .week-nav {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 0.65rem 1rem;
+            margin-bottom: 1rem;
+        }
+        .week-title {
+            font-size: 1rem;
+            font-weight: 700;
+            color: #fff;
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+        }
+        .week-badge {
+            font-size: 0.75rem;
+            background: rgba(56, 189, 248, 0.2);
+            color: #38bdf8;
+            padding: 0.15rem 0.5rem;
+            border-radius: 6px;
+            font-weight: 600;
+        }
+        .nav-btn {
+            background: #0f172a;
+            border: 1px solid var(--border);
+            color: var(--text-main);
+            padding: 0.45rem 0.85rem;
+            border-radius: 8px;
+            cursor: pointer;
+            font-size: 0.85rem;
+            font-weight: 600;
+            display: inline-flex;
+            align-items: center;
+            gap: 0.35rem;
+            transition: all 0.15s;
+        }
+        .nav-btn:hover { background: var(--surface-hover); border-color: #64748b; }
+        .nav-btn:disabled { opacity: 0.4; cursor: not-allowed; }
 
         /* Filters */
         .filters {
             background: var(--surface);
             border-radius: 12px;
-            padding: 1rem;
-            margin-bottom: 1.5rem;
+            padding: 0.85rem 1rem;
+            margin-bottom: 1.2rem;
             display: flex;
             flex-wrap: wrap;
             gap: 1rem;
@@ -232,14 +303,14 @@ HTML_PAGE = """<!DOCTYPE html>
             gap: 0.5rem;
             overflow-x: auto;
             padding-bottom: 0.5rem;
-            margin-bottom: 1.5rem;
+            margin-bottom: 1.2rem;
             scrollbar-width: thin;
         }
         .day-tab {
             background: var(--surface);
             border: 1px solid var(--border);
             color: var(--text-muted);
-            padding: 0.6rem 1.2rem;
+            padding: 0.6rem 1.1rem;
             border-radius: 10px;
             cursor: pointer;
             font-weight: 500;
@@ -260,7 +331,7 @@ HTML_PAGE = """<!DOCTYPE html>
         }
         .day-tab .count {
             font-size: 0.75rem;
-            opacity: 0.8;
+            opacity: 0.85;
             background: rgba(0,0,0,0.25);
             padding: 0.1rem 0.4rem;
             border-radius: 10px;
@@ -290,12 +361,12 @@ HTML_PAGE = """<!DOCTYPE html>
             background: var(--surface-hover);
         }
         .slot-time {
-            font-size: 1.25rem;
+            font-size: 1.2rem;
             font-weight: 700;
             color: #fff;
             display: flex;
             align-items: center;
-            gap: 0.4rem;
+            gap: 0.35rem;
         }
         .club-tag {
             display: inline-flex;
@@ -340,8 +411,8 @@ HTML_PAGE = """<!DOCTYPE html>
             border: 3px solid rgba(255,255,255,0.1);
             border-top: 3px solid #38bdf8;
             border-radius: 50%;
-            width: 24px;
-            height: 24px;
+            width: 20px;
+            height: 20px;
             animation: spin 0.8s linear infinite;
             display: inline-block;
             vertical-align: middle;
@@ -355,10 +426,24 @@ HTML_PAGE = """<!DOCTYPE html>
     <header>
         <div>
             <h1>🎾 Campi Liberi Aggregati</h1>
-            <div class="meta" id="update-time">Caricamento disponibilità in corso...</div>
+            <div class="meta" id="update-time">Caricamento in corso...</div>
         </div>
         <button class="btn" id="refresh-btn" onclick="loadData(true)">🔄 Aggiorna Ora</button>
     </header>
+
+    <!-- Week Navigation -->
+    <div class="week-nav">
+        <button class="nav-btn" id="prev-week-btn" onclick="changeWeek(-1)">
+            ⬅️ Settimana precedente
+        </button>
+        <div class="week-title">
+            <span id="week-label">Caricamento...</span>
+            <span class="week-badge" id="week-badge"></span>
+        </div>
+        <button class="nav-btn" id="next-week-btn" onclick="changeWeek(1)">
+            Settimana successiva ➡️
+        </button>
+    </div>
 
     <!-- Filters -->
     <div class="filters">
@@ -380,13 +465,14 @@ HTML_PAGE = """<!DOCTYPE html>
     <!-- Free Slots Grid -->
     <div id="slots-container">
         <div class="state-box">
-            <div class="spinner"></div> Recupero slot liberi dai circoli...
+            <div class="spinner"></div> Recupero disponibilità dai circoli...
         </div>
     </div>
 </div>
 
 <script>
 let state = {
+    weekOffset: 0,
     data: null,
     selectedDayIndex: 0,
     selectedClub: 'all',
@@ -395,23 +481,44 @@ let state = {
 
 async function loadData(force = false) {
     const btn = document.getElementById('refresh-btn');
+    const container = document.getElementById('slots-container');
     btn.disabled = true;
-    btn.innerHTML = '<div class="spinner" style="width:14px;height:14px;margin-right:4px;"></div> Scansione...';
+    container.innerHTML = '<div class="state-box"><div class="spinner"></div> Scansione settimana dai circoli in corso...</div>';
 
     try {
-        const resp = await fetch('/api/slots' + (force ? '?force=1' : ''));
+        const resp = await fetch(`/api/slots?week=${state.weekOffset}` + (force ? '&force=1' : ''));
         const json = await resp.json();
         state.data = json;
+        
+        // Update week navigation labels
+        document.getElementById('week-label').innerText = json.week_label;
+        const badge = document.getElementById('week-badge');
+        if (state.weekOffset === 0) {
+            badge.innerText = 'Settimana Corrente';
+            badge.style.display = 'inline-block';
+        } else if (state.weekOffset > 0) {
+            badge.innerText = `+${state.weekOffset} sett.`;
+            badge.style.display = 'inline-block';
+        } else {
+            badge.innerText = `${state.weekOffset} sett.`;
+            badge.style.display = 'inline-block';
+        }
+
         document.getElementById('update-time').innerText = `Aggiornato alle ${json.updated_at} • ${json.total_slots} slot liberi totali`;
         renderClubFilters();
         renderDays();
         renderSlots();
     } catch (err) {
-        document.getElementById('slots-container').innerHTML = '<div class="state-box" style="color:#ef4444;">Errore di caricamento. Riprova.</div>';
+        container.innerHTML = '<div class="state-box" style="color:#ef4444;">Errore nel caricamento. Riprova.</div>';
     } finally {
         btn.disabled = false;
-        btn.innerHTML = '🔄 Aggiorna Ora';
     }
+}
+
+function changeWeek(delta) {
+    state.weekOffset += delta;
+    state.selectedDayIndex = 0; // reset to Monday
+    loadData(false);
 }
 
 function renderClubFilters() {
@@ -481,7 +588,7 @@ function selectDay(idx) {
 function renderSlots() {
     const cont = document.getElementById('slots-container');
     if (!state.data.days.length || !state.data.days[state.selectedDayIndex]) {
-        cont.innerHTML = '<div class="state-box">Nessuna disponibilità trovata.</div>';
+        cont.innerHTML = '<div class="state-box">Nessuna disponibilità trovata per questa settimana.</div>';
         return;
     }
 
@@ -521,15 +628,19 @@ document.addEventListener('DOMContentLoaded', () => loadData(false));
 class SimpleAggregatorHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path == "/" or parsed.path == "/index.html":
+        if parsed.path in ("/", "/index.html"):
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
             self.wfile.write(HTML_PAGE.encode("utf-8"))
         elif parsed.path == "/api/slots":
             qs = urllib.parse.parse_qs(parsed.query)
+            try:
+                week_offset = int(qs.get("week", ["0"])[0])
+            except ValueError:
+                week_offset = 0
             force = "force" in qs
-            data = get_cached_data(force=force)
+            data = get_cached_data(week_offset=week_offset, force=force)
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Access-Control-Allow-Origin", "*")
@@ -540,15 +651,11 @@ class SimpleAggregatorHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
 
     def log_message(self, format, *args):
-        # silenzia log verboso http
         return
 
 def run_server(port=8080):
-    # Precarica la cache in background
-    threading.Thread(target=get_cached_data, daemon=True).start()
-    
+    threading.Thread(target=get_cached_data, args=(0,), daemon=True).start()
     server_address = ("", port)
-    # allow_reuse_address to avoid address already in use errors
     socketserver.TCPServer.allow_reuse_address = True
     with socketserver.TCPServer(server_address, SimpleAggregatorHandler) as httpd:
         logging.info(f"🎾 Tennis Aggregator UI avviato su http://localhost:{port}")
