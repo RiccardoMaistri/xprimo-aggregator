@@ -55,7 +55,7 @@ HEADERS = {
 }
 
 CACHE = {}
-CACHE_TTL = 180  # 3 minutes
+CACHE_TTL = 600  # 10 minutes
 
 def clean_court_name(raw_name):
     """
@@ -498,12 +498,27 @@ async function loadData(force = false) {
 
         renderClubFilters();
         renderColumns();
+
+        // Pre-load next week in background for instant navigation
+        preloadNextWeek();
     } catch (err) {
         document.getElementById('columns-container').innerHTML = '<div class="loading-box" style="color:#ef4444;">Errore di caricamento. Riprova.</div>';
     } finally {
         btn.disabled = false;
         btn.innerText = '🔄';
     }
+}
+
+function preloadNextWeek() {
+    const nextWeek = state.weekOffset + 1;
+    // Only preload if not already cached (avoid redundant requests)
+    if (!window.preloadedWeeks) window.preloadedWeeks = new Set();
+    if (window.preloadedWeeks.has(nextWeek)) return;
+    
+    window.preloadedWeeks.add(nextWeek);
+    fetch(`/api/slots?week=${nextWeek}`, { priority: 'low' }).catch(() => {
+        window.preloadedWeeks.delete(nextWeek);
+    });
 }
 
 function changeWeek(delta) {
