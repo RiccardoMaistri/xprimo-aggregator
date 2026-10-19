@@ -5,6 +5,7 @@ Clean, Balanced Modern Web UI & Aggregator for Tennis Courts (xPrimo / Artico).
 """
 
 import collections
+import concurrent.futures
 import http.server
 import json
 import logging
@@ -134,7 +135,7 @@ def get_week_monday_epoch(week_offset=0):
     return int(target_monday.timestamp()), target_monday, today_label
 
 def scrape_club(club, week_offset):
-    """Scrape a single club for a given week. Returns (slots, etag)."""
+    """Scrape a single club for a given week using concurrent per-court requests. Returns (slots, etag)."""
     monday_epoch, target_monday, _ = get_week_monday_epoch(week_offset)
     sunday_midnight = target_monday + timedelta(days=6)
     week_label = f"{target_monday.strftime('%d %b')} – {sunday_midnight.strftime('%d %b %Y')}"
@@ -156,82 +157,76 @@ def scrape_club(club, week_offset):
             resp = session.get(group_url, headers={"Referer": index_url}, timeout=10)
             soup = BeautifulSoup(resp.text, "html.parser")
 
-            # Discover courts from navigation links (for court_id and clean names)
-            court_map = {}  # court_id -> (clean_name, court_badge, court_full)
+            # Discover courts from navigation links
+            courts = []  # list of (cname, cid, clean_name, court_badge)
             for a in soup.find_all("a"):
                 href = a.get("href", "")
                 if "filter_pcampo_id" in href:
                     qs = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
                     cid = qs.get("filter_pcampo_id", [None])[0]
                     cname = a.get_text(strip=True)
-                    if cid and cid not in court_map:
+                    if cid:
                         clean_name, court_badge = clean_court_name(cname)
-                        court_map[cid] = (clean_name, court_badge, cname)
+                        courts.append((cname, cid, clean_name, court_badge))
 
-            # Parse ALL slots directly from the group page (no per-court requests!)
-            # The group page already contains all courts' availability
-            for col in soup.find_all("td", class_="cal_td"):
-                dow = col.find("div", class_="cal_dow")
-                day_text = dow.get_text(separator=" ", strip=True) if dow else ""
+            if not courts:
+                continue
 
-                for slot in col.find_all("div", class_="slot_ready"):
-                    ora_el = slot.find("div", class_="slot_ora")
-                    if not ora_el:
-                        continue
-                    time_str = ora_el.get_text(strip=True)
-                    epoch = slot.get("data-filter_epoch", "")
-                    
-                    # Determine which court this slot belongs to
-                    # The slot is inside a column structure; find the court context
-                    # xPrimo puts court identifier in the slot or parent elements
-                    court_id = None
-                    court_clean = "Campo"
-                    court_badge = ""
-                    court_full = ""
-                    
-                    # Try to find court_id from slot attributes or parent elements
-                    # Check slot's data attributes first
-                    if slot.get("data-pcampo_id"):
-                        court_id = slot.get("data-pcampo_id")
-                    elif slot.get("data-campo_id"):
-                        court_id = slot.get("data-campo_id")
-                    else:
-                        # Fallback: find nearest court header/link in the column
-                        # The column may have court context; check parent structure
-                        pass
-                    
-                    # If we can't determine court_id from slot, use the first court as fallback
-                    # (This shouldn't happen with proper xPrimo HTML, but safety net)
-                    if not court_id and court_map:
-                        court_id = list(court_map.keys())[0]
-                    
-                    if court_id and court_id in court_map:
-                        court_clean, court_badge, court_full = court_map[court_id]
-                    elif court_map:
-                        # Use first available court
-                        court_id, (court_clean, court_badge, court_full) = list(court_map.items())[0]
-                    
-                    # Build booking URL for this specific court
-                    booking_url = (
-                        club["base_url"]
-                        + f"?_a=primopob.prenota_week&filter_pcampo_id={court_id}&filter_epoch={monday_epoch}"
-                    ) if court_id else group_url
+            # Fetch all court pages concurrently
+            def fetch_court(cname, cid, clean_name, court_badge):
+                court_url = (
+                    club["base_url"]
+                    + f"?_a=primopob.prenota_week&filter_pcampo_id={cid}&filter_epoch={monday_epoch}"
+                )
+                # Each thread needs its own session for thread safety
+                court_session = requests.Session()
+                court_session.headers.update(HEADERS)
+                court_session.get(index_url, timeout=10)  # Initialize session
+                rc = court_session.get(court_url, headers={"Referer": index_url}, timeout=10)
+                sc = BeautifulSoup(rc.text, "html.parser")
 
-                    all_slots.append({
-                        "club_id": club["id"],
-                        "club": club["short"],
-                        "club_full": club["name"],
-                        "club_color": club["color"],
-                        "group": group_name,
-                        "court": court_clean,
-                        "court_detail": court_badge,
-                        "court_full": court_full,
-                        "court_id": court_id or "",
-                        "day": day_text,
-                        "time": time_str,
-                        "epoch": int(epoch) if epoch.isdigit() else 0,
-                        "booking_url": booking_url
-                    })
+                court_slots = []
+                for col in sc.find_all("td", class_="cal_td"):
+                    dow = col.find("div", class_="cal_dow")
+                    day_text = dow.get_text(separator=" ", strip=True) if dow else ""
+
+                    for slot in col.find_all("div", class_="slot_ready"):
+                        ora_el = slot.find("div", class_="slot_ora")
+                        if not ora_el:
+                            continue
+                        time_str = ora_el.get_text(strip=True)
+                        epoch = slot.get("data-filter_epoch", "")
+
+                        court_slots.append({
+                            "club_id": club["id"],
+                            "club": club["short"],
+                            "club_full": club["name"],
+                            "club_color": club["color"],
+                            "group": group_name,
+                            "court": clean_name,
+                            "court_detail": court_badge,
+                            "court_full": cname,
+                            "court_id": cid,
+                            "day": day_text,
+                            "time": time_str,
+                            "epoch": int(epoch) if epoch.isdigit() else 0,
+                            "booking_url": court_url
+                        })
+                return court_slots
+
+            # Execute concurrent requests (max 8 workers to avoid overwhelming the server)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
+                future_to_court = {
+                    executor.submit(fetch_court, cname, cid, clean_name, court_badge): (cname, cid)
+                    for cname, cid, clean_name, court_badge in courts
+                }
+                for future in concurrent.futures.as_completed(future_to_court):
+                    cname, cid = future_to_court[future]
+                    try:
+                        court_slots = future.result()
+                        all_slots.extend(court_slots)
+                    except Exception as e:
+                        logging.error(f"Errore scraping {club['name']} - {cname} ({cid}): {e}")
     except Exception as e:
         logging.error(f"Errore scraping {club['name']} (week_offset={week_offset}): {e}")
         raise
