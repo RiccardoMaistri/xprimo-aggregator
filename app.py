@@ -175,7 +175,8 @@ def scrape_all_clubs(week_offset=0):
         "days": sorted_days,
         "total_slots": len(all_slots),
         "clubs": [{"id": c["id"], "name": c["name"], "short": c["short"], "color": c["color"]} for c in CLUBS],
-        "updated_at": datetime.now().strftime("%H:%M:%S")
+        "updated_at": datetime.now().strftime("%H:%M:%S"),
+        "current_epoch": int(datetime.now(tz=ROME_TZ).timestamp())
     }
 
 def get_cached_data(week_offset=0, force=False):
@@ -474,7 +475,8 @@ let state = {
     weekOffset: 0,
     data: null,
     selectedClub: 'all',
-    timeFilter: 'all'
+    timeFilter: 'all',
+    currentEpoch: 0
 };
 
 async function loadData(force = false) {
@@ -486,6 +488,7 @@ async function loadData(force = false) {
         const resp = await fetch(`/api/slots?week=${state.weekOffset}` + (force ? '&force=1' : ''));
         const json = await resp.json();
         state.data = json;
+        state.currentEpoch = json.current_epoch || 0;
         
         document.getElementById('week-label').innerText = json.week_label;
         const tag = document.getElementById('week-tag');
@@ -551,7 +554,7 @@ function setTimeFilter(filter, el) {
     renderColumns();
 }
 
-function getFilteredSlots(daySlots) {
+function getFilteredSlots(daySlots, dayEpoch) {
     return daySlots.filter(s => {
         if (state.selectedClub !== 'all' && s.club_id !== state.selectedClub) return false;
         if (state.timeFilter === 'evening') {
@@ -560,6 +563,10 @@ function getFilteredSlots(daySlots) {
         } else if (state.timeFilter === 'lunch') {
             const h = parseInt(s.time.split(':')[0], 10);
             if (h < 12 || h > 14) return false;
+        }
+        // Hide past slots for current day (weekOffset === 0)
+        if (state.weekOffset === 0 && dayEpoch && state.currentEpoch) {
+            if (s.epoch < state.currentEpoch) return false;
         }
         return true;
     });
@@ -574,7 +581,7 @@ function renderColumns() {
 
     let html = '';
     for (const d of state.data.days) {
-        const slots = getFilteredSlots(d.slots);
+        const slots = getFilteredSlots(d.slots, d.epoch);
         
         let shortDay = d.day.replace('Lunedì', 'Lun').replace('Martedì', 'Mar')
                             .replace('Mercoledì', 'Mer').replace('Giovedì', 'Gio')
