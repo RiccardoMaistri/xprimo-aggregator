@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Lightweight Ultra-Minimal Web UI & Aggregator for Tennis Courts (xPrimo / Artico).
-Single-line hyper-compact slot cards, 7 day columns, compact headers, zero DB.
+Clean, Balanced Modern Web UI & Aggregator for Tennis Courts (xPrimo / Artico).
+7-day column layout, readable courts, clear club tags, zero DB.
 """
 
 import collections
@@ -28,23 +28,23 @@ CLUBS = [
         "id": "ata",
         "name": "ATA Battisti",
         "short": "ATA",
-        "color": "#10b981",
+        "color": "#10b981", # emerald
         "base_url": "https://www.ataprenota.it/it/prenota/",
         "groups": ["Campi all'aperto", "Campi Indoor"]
     },
     {
         "id": "trento",
         "name": "Tennis Trento",
-        "short": "TN",
-        "color": "#38bdf8",
+        "short": "Trento",
+        "color": "#38bdf8", # sky blue
         "base_url": "https://www.prenotatennistrento.it/it/prenota/",
         "groups": ["Tennis p.za Venezia"]
     },
     {
         "id": "argentario",
         "name": "GS Argentario",
-        "short": "ARG",
-        "color": "#f59e0b",
+        "short": "Argentario",
+        "color": "#f59e0b", # amber
         "base_url": "https://primo.gsargentario.it/it/prenota/",
         "groups": ["1. tennis Cognola", "2. tennis Lavis"]
     }
@@ -57,22 +57,25 @@ HEADERS = {
 CACHE = {}
 CACHE_TTL = 180  # 3 minutes
 
-def simplify_court_name(raw_name):
+def clean_court_name(raw_name):
     """
-    Rende il nome del campo ultra-essenziale:
-    'Campo 01' -> 'C1'
-    'Campo 2 tennis' -> 'C2'
-    'Campo 3 tennis Scoperto' -> 'C3 (Scop)'
-    'Campo 5 tennis Coperto' -> 'C5 (Cop)'
+    Rende il nome del campo pulito e leggibile senza abbreviazioni criptiche:
+    'Campo 01' -> 'Campo 1'
+    'Campo 2 tennis' -> 'Campo 2'
+    'Campo 3 tennis Scoperto' -> 'Campo 3 (Est)'
+    'Campo 5 tennis Coperto' -> 'Campo 5 (Cop)'
     """
     m = re.search(r"(\d+)", raw_name)
-    num = m.group(1).lstrip("0") if m else raw_name
-    res = f"C{num}"
-    if "scopert" in raw_name.lower():
-        res += " Ext"
-    elif "copert" in raw_name.lower() or "indoor" in raw_name.lower():
-        res += " In"
-    return res
+    num = m.group(1).lstrip("0") if m else ""
+    base = f"Campo {num}" if num else raw_name
+    
+    extra = ""
+    lower = raw_name.lower()
+    if "scopert" in lower:
+        extra = " • All'aperto"
+    elif "copert" in lower or "indoor" in lower:
+        extra = " • Coperto"
+    return base, extra
 
 def get_week_monday_epoch(week_offset=0):
     now = datetime.now(tz=ROME_TZ)
@@ -84,7 +87,7 @@ def get_week_monday_epoch(week_offset=0):
 def scrape_all_clubs(week_offset=0):
     monday_epoch, target_monday = get_week_monday_epoch(week_offset)
     sunday_midnight = target_monday + timedelta(days=6)
-    week_label = f"{target_monday.strftime('%d/%m')} - {sunday_midnight.strftime('%d/%m/%Y')}"
+    week_label = f"{target_monday.strftime('%d %b')} – {sunday_midnight.strftime('%d %b %Y')}"
     
     all_slots = []
     for club in CLUBS:
@@ -120,7 +123,7 @@ def scrape_all_clubs(week_offset=0):
                     rc = session.get(court_url, headers={"Referer": index_url}, timeout=10)
                     sc = BeautifulSoup(rc.text, "html.parser")
 
-                    short_court = simplify_court_name(cname)
+                    clean_name, court_badge = clean_court_name(cname)
 
                     for col in sc.find_all("td", class_="cal_td"):
                         dow = col.find("div", class_="cal_dow")
@@ -139,7 +142,8 @@ def scrape_all_clubs(week_offset=0):
                                 "club_full": club["name"],
                                 "club_color": club["color"],
                                 "group": group_name,
-                                "court": short_court,
+                                "court": clean_name,
+                                "court_detail": court_badge,
                                 "court_full": cname,
                                 "court_id": cid,
                                 "day": day_text,
@@ -190,87 +194,108 @@ HTML_PAGE = """<!DOCTYPE html>
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Campi Tennis</title>
+    <title>Disponibilità Campi Tennis & Padel</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
     <style>
         :root {
-            --bg: #0b0f19;
-            --surface: #111827;
-            --surface-slot: #1a2234;
-            --surface-hover: #243048;
-            --border: #1f293d;
-            --border-subtle: #2b3852;
-            --text-main: #f3f4f6;
+            --bg: #0f172a;
+            --surface: #1e293b;
+            --surface-card: #24344d;
+            --surface-hover: #2f4363;
+            --border: #334155;
+            --border-card: #3b4c68;
+            --text-main: #f8fafc;
             --text-muted: #94a3b8;
             --text-dim: #64748b;
+            --accent: #38bdf8;
         }
         * { box-sizing: border-box; margin: 0; padding: 0; }
         body {
-            font-family: 'Inter', -apple-system, sans-serif;
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
             background-color: var(--bg);
             color: var(--text-main);
-            padding: 0.4rem 0.5rem;
+            padding: 0.85rem 1rem 2rem;
             min-height: 100vh;
         }
 
-        /* Minimal Header */
+        /* Top Navigation Bar */
         .topbar {
             display: flex;
             align-items: center;
             justify-content: space-between;
-            gap: 0.5rem;
+            gap: 1rem;
             flex-wrap: wrap;
-            padding-bottom: 0.4rem;
-            margin-bottom: 0.4rem;
+            padding-bottom: 0.85rem;
+            margin-bottom: 0.85rem;
             border-bottom: 1px solid var(--border);
-            font-size: 0.78rem;
+        }
+        .brand {
+            font-size: 1.05rem;
+            font-weight: 700;
+            color: #fff;
+            display: flex;
+            align-items: center;
+            gap: 0.45rem;
         }
         .week-nav {
             display: flex;
             align-items: center;
-            gap: 0.3rem;
+            gap: 0.4rem;
         }
         .nav-btn {
             background: var(--surface);
-            border: 1px solid var(--border-subtle);
-            color: var(--text-main);
-            padding: 0.2rem 0.5rem;
-            border-radius: 4px;
-            cursor: pointer;
-            font-size: 0.75rem;
-            font-weight: 600;
-        }
-        .nav-btn:hover { background: var(--surface-hover); }
-        .week-label {
-            font-weight: 700;
-            color: #fff;
-            padding: 0.15rem 0.45rem;
-            background: var(--surface);
-            border-radius: 4px;
             border: 1px solid var(--border);
-            font-size: 0.78rem;
+            color: var(--text-main);
+            padding: 0.35rem 0.65rem;
+            border-radius: 6px;
+            cursor: pointer;
+            font-size: 0.82rem;
+            font-weight: 600;
+            transition: all 0.15s;
+        }
+        .nav-btn:hover { background: var(--surface-hover); border-color: #64748b; }
+        .week-label {
+            font-weight: 600;
+            color: #fff;
+            padding: 0.3rem 0.75rem;
+            background: var(--surface);
+            border-radius: 6px;
+            border: 1px solid var(--border);
+            font-size: 0.84rem;
+            display: inline-flex;
+            align-items: center;
+            gap: 0.4rem;
+        }
+        .week-tag {
+            font-size: 0.7rem;
+            background: rgba(56, 189, 248, 0.15);
+            color: #38bdf8;
+            padding: 0.1rem 0.35rem;
+            border-radius: 4px;
         }
 
         .controls {
             display: flex;
             align-items: center;
-            gap: 0.35rem;
+            gap: 0.6rem;
             margin-left: auto;
         }
         .filter-pill {
             background: var(--surface);
-            border: 1px solid var(--border-subtle);
+            border: 1px solid var(--border);
             color: var(--text-muted);
-            padding: 0.15rem 0.45rem;
-            border-radius: 10px;
-            font-size: 0.72rem;
+            padding: 0.28rem 0.65rem;
+            border-radius: 14px;
+            font-size: 0.78rem;
             cursor: pointer;
             user-select: none;
             display: inline-flex;
             align-items: center;
-            gap: 0.25rem;
+            gap: 0.35rem;
+            transition: all 0.15s;
         }
+        .filter-pill:hover { color: #fff; border-color: #64748b; }
         .filter-pill.active {
             background: #2563eb;
             color: #fff;
@@ -278,8 +303,8 @@ HTML_PAGE = """<!DOCTYPE html>
             font-weight: 600;
         }
         .club-dot {
-            width: 6px;
-            height: 6px;
+            width: 7px;
+            height: 7px;
             border-radius: 50%;
             display: inline-block;
         }
@@ -287,112 +312,123 @@ HTML_PAGE = """<!DOCTYPE html>
         /* 7 Columns Layout */
         .days-grid {
             display: grid;
-            grid-template-columns: repeat(7, minmax(115px, 1fr));
-            gap: 0.35rem;
+            grid-template-columns: repeat(7, minmax(145px, 1fr));
+            gap: 0.65rem;
             overflow-x: auto;
             align-items: start;
         }
-        @media (max-width: 950px) {
+        @media (max-width: 1150px) {
             .days-grid {
-                grid-template-columns: repeat(7, 130px);
+                grid-template-columns: repeat(7, 160px);
             }
         }
 
         .day-col {
             background: var(--surface);
             border: 1px solid var(--border);
-            border-radius: 6px;
+            border-radius: 10px;
             display: flex;
             flex-direction: column;
             overflow: hidden;
-            min-height: calc(100vh - 60px);
+            min-height: calc(100vh - 85px);
         }
         .day-header {
-            background: #141c2c;
-            padding: 0.3rem 0.4rem;
+            background: #182234;
+            padding: 0.55rem 0.65rem;
             border-bottom: 1px solid var(--border);
-            display: flex;
-            justify-content: space-between;
-            align-items: baseline;
             position: sticky;
             top: 0;
             z-index: 2;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
         }
         .day-name {
-            font-size: 0.75rem;
+            font-size: 0.84rem;
             font-weight: 700;
             color: #fff;
         }
         .day-count {
-            font-size: 0.65rem;
-            color: var(--text-dim);
-            font-family: 'JetBrains Mono', monospace;
+            font-size: 0.72rem;
+            color: #38bdf8;
+            font-weight: 600;
+            background: rgba(56, 189, 248, 0.12);
+            padding: 0.1rem 0.4rem;
+            border-radius: 10px;
         }
 
         .day-slots {
-            padding: 0.25rem;
+            padding: 0.45rem;
             display: flex;
             flex-direction: column;
-            gap: 0.2rem;
+            gap: 0.4rem;
             flex: 1;
         }
 
-        /* Ultra-minimal Single-line Slot */
-        .slot-item {
-            background: var(--surface-slot);
-            border: 1px solid var(--border-subtle);
-            border-radius: 4px;
-            padding: 0.25rem 0.35rem;
+        /* Balanced Clean Slot Card */
+        .slot-card {
+            background: var(--surface-card);
+            border: 1px solid var(--border-card);
+            border-radius: 7px;
+            padding: 0.45rem 0.55rem;
             text-decoration: none;
             color: inherit;
             display: flex;
-            align-items: center;
-            justify-content: space-between;
+            flex-direction: column;
             gap: 0.25rem;
-            transition: all 0.1s ease;
-            font-size: 0.73rem;
-            line-height: 1;
+            transition: all 0.15s ease;
         }
-        .slot-item:hover {
+        .slot-card:hover {
             background: var(--surface-hover);
             border-color: #64748b;
+            transform: translateY(-1px);
+        }
+        .slot-top {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
         }
         .slot-time {
-            font-family: 'JetBrains Mono', monospace;
+            font-size: 0.95rem;
             font-weight: 700;
             color: #fff;
-            font-size: 0.78rem;
+            letter-spacing: -0.01em;
         }
-        .slot-info {
+        .slot-club-badge {
+            font-size: 0.68rem;
+            font-weight: 700;
+            padding: 0.12rem 0.38rem;
+            border-radius: 4px;
+            text-transform: uppercase;
+            letter-spacing: 0.02em;
+        }
+        .slot-bottom {
             display: flex;
             align-items: center;
-            gap: 0.3rem;
-        }
-        .slot-court {
+            justify-content: space-between;
+            font-size: 0.75rem;
             color: var(--text-muted);
-            font-size: 0.68rem;
-            font-weight: 500;
         }
-        .slot-badge {
-            font-size: 0.62rem;
-            font-weight: 700;
-            padding: 0.08rem 0.25rem;
-            border-radius: 3px;
-            text-transform: uppercase;
-            letter-spacing: -0.02em;
+        .slot-court-name {
+            font-weight: 500;
+            color: #e2e8f0;
+        }
+        .slot-court-detail {
+            font-size: 0.68rem;
+            color: var(--text-dim);
         }
 
         .empty-day {
             text-align: center;
-            font-size: 0.68rem;
+            font-size: 0.76rem;
             color: var(--text-dim);
-            padding: 1.5rem 0.2rem;
+            padding: 2.5rem 0.5rem;
         }
         .loading-box {
             text-align: center;
-            padding: 3rem 1rem;
+            padding: 4rem 1rem;
             color: var(--text-muted);
-            font-size: 0.85rem;
+            font-size: 0.9rem;
             grid-column: 1 / -1;
         }
     </style>
@@ -400,28 +436,33 @@ HTML_PAGE = """<!DOCTYPE html>
 <body>
 
 <div class="topbar">
+    <div class="brand">🎾 Campi Liberi</div>
+
     <div class="week-nav">
-        <button class="nav-btn" onclick="changeWeek(-1)">◀</button>
-        <div class="week-label" id="week-label">...</div>
-        <button class="nav-btn" onclick="changeWeek(1)">▶</button>
+        <button class="nav-btn" onclick="changeWeek(-1)" title="Settimana precedente">◀</button>
+        <div class="week-label">
+            <span id="week-label">Caricamento...</span>
+            <span class="week-tag" id="week-tag" style="display:none;">Oggi</span>
+        </div>
+        <button class="nav-btn" onclick="changeWeek(1)" title="Settimana successiva">▶</button>
     </div>
 
     <!-- Filters -->
     <div class="controls">
-        <div style="display:flex; gap:0.2rem;" id="club-filters"></div>
-        <div style="height:12px; width:1px; background:var(--border-subtle); margin:0 0.15rem;"></div>
-        <div style="display:flex; gap:0.2rem;">
+        <div style="display:flex; gap:0.3rem;" id="club-filters"></div>
+        <div style="height:14px; width:1px; background:var(--border); margin:0 0.2rem;"></div>
+        <div style="display:flex; gap:0.3rem;">
             <div class="filter-pill active" onclick="setTimeFilter('all', this)">Tutti</div>
-            <div class="filter-pill" onclick="setTimeFilter('lunch', this)">12-14</div>
-            <div class="filter-pill" onclick="setTimeFilter('evening', this)">18+</div>
+            <div class="filter-pill" onclick="setTimeFilter('lunch', this)">12-14:30</div>
+            <div class="filter-pill" onclick="setTimeFilter('evening', this)">Dalle 18:00</div>
         </div>
-        <button class="nav-btn" id="refresh-btn" onclick="loadData(true)" title="Forza ricarica">🔄</button>
+        <button class="nav-btn" id="refresh-btn" onclick="loadData(true)" title="Ricarica disponibilità">🔄</button>
     </div>
 </div>
 
 <!-- 7 Day Columns -->
 <div class="days-grid" id="columns-container">
-    <div class="loading-box">Caricamento disponibilità...</div>
+    <div class="loading-box">Caricamento disponibilità dai circoli...</div>
 </div>
 
 <script>
@@ -442,7 +483,15 @@ async function loadData(force = false) {
         const json = await resp.json();
         state.data = json;
         
-        document.getElementById('week-label').innerText = json.week_label + (state.weekOffset === 0 ? ' (Oggi)' : '');
+        document.getElementById('week-label').innerText = json.week_label;
+        const tag = document.getElementById('week-tag');
+        if (state.weekOffset === 0) {
+            tag.innerText = 'Questa sett.';
+            tag.style.display = 'inline';
+        } else {
+            tag.style.display = 'none';
+        }
+
         renderClubFilters();
         renderColumns();
     } catch (err) {
@@ -511,28 +560,31 @@ function renderColumns() {
         let shortDay = d.day.replace('Lunedì', 'Lun').replace('Martedì', 'Mar')
                             .replace('Mercoledì', 'Mer').replace('Giovedì', 'Gio')
                             .replace('Venerdì', 'Ven').replace('Sabato', 'Sab')
-                            .replace('Domenica', 'Dom').replace(' Ottobre', '').replace(' Novembre', ' Nov');
+                            .replace('Domenica', 'Dom');
 
         html += `
         <div class="day-col">
             <div class="day-header">
                 <span class="day-name">${shortDay}</span>
-                <span class="day-count">${slots.length}</span>
+                <span class="day-count">${slots.length} liberi</span>
             </div>
             <div class="day-slots">`;
 
         if (!slots.length) {
-            html += `<div class="empty-day">-</div>`;
+            html += `<div class="empty-day">Nessun campo libero</div>`;
         } else {
             for (const s of slots) {
                 html += `
-                <a class="slot-item" href="${s.booking_url}" target="_blank" rel="noopener" title="${s.club_full} - ${s.court_full} (${s.group})">
-                    <span class="slot-time">${s.time}</span>
-                    <div class="slot-info">
-                        <span class="slot-court">${s.court}</span>
-                        <span class="slot-badge" style="background:${s.club_color}22; color:${s.club_color}; border:1px solid ${s.club_color}55;">
+                <a class="slot-card" href="${s.booking_url}" target="_blank" rel="noopener" title="${s.club_full} • ${s.court_full} (${s.group})">
+                    <div class="slot-top">
+                        <span class="slot-time">${s.time}</span>
+                        <span class="slot-club-badge" style="background:${s.club_color}22; color:${s.club_color}; border:1px solid ${s.club_color}55;">
                             ${s.club}
                         </span>
+                    </div>
+                    <div class="slot-bottom">
+                        <span class="slot-court-name">${s.court}</span>
+                        <span class="slot-court-detail">${s.court_detail}</span>
                     </div>
                 </a>`;
             }
@@ -585,7 +637,7 @@ def run_server(port=8080):
     server_address = ("", port)
     socketserver.TCPServer.allow_reuse_address = True
     with socketserver.TCPServer(server_address, SimpleAggregatorHandler) as httpd:
-        logging.info(f"🎾 Tennis Aggregator Ultra-Minimal avviato su http://localhost:{port}")
+        logging.info(f"🎾 Tennis Aggregator avviato su http://localhost:{port}")
         httpd.serve_forever()
 
 if __name__ == "__main__":
