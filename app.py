@@ -35,7 +35,7 @@ CLUBS = [
     {
         "id": "trento",
         "name": "Tennis Trento",
-        "short": "Trento",
+        "short": "CTT",
         "color": "#38bdf8", # sky blue
         "base_url": "https://www.prenotatennistrento.it/it/prenota/",
         "groups": ["Tennis p.za Venezia"]
@@ -43,7 +43,7 @@ CLUBS = [
     {
         "id": "argentario",
         "name": "GS Argentario",
-        "short": "Argentario",
+        "short": "ARG",
         "color": "#f59e0b", # amber
         "base_url": "https://primo.gsargentario.it/it/prenota/",
         "groups": ["1. tennis Cognola", "2. tennis Lavis"]
@@ -54,8 +54,54 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 }
 
-CACHE = {}
-CACHE_TTL = 600  # 10 minutes
+# Per-club cache with metadata for delta updates
+CLUB_CACHE = {}  # {(club_id, week_offset): {"slots": [...], "last_updated": ts, "etag": str, "status": "fresh|stale|fetching"}}
+CACHE_TTL = 180  # 3 minutes - fresh
+STALE_TTL = 600  # 10 minutes - serve stale while background refresh
+
+def get_club_cache_key(club_id, week_offset):
+    return (club_id, week_offset)
+
+def is_cache_fresh(club_id, week_offset):
+    key = get_club_cache_key(club_id, week_offset)
+    entry = CLUB_CACHE.get(key)
+    if not entry:
+        return False
+    age = time.time() - entry["last_updated"]
+    return age < CACHE_TTL
+
+def is_cache_usable(club_id, week_offset):
+    """Cache is usable if fresh or within stale window."""
+    key = get_club_cache_key(club_id, week_offset)
+    entry = CLUB_CACHE.get(key)
+    if not entry:
+        return False
+    age = time.time() - entry["last_updated"]
+    return age < STALE_TTL
+
+def mark_club_fetching(club_id, week_offset):
+    """Mark a club as being fetched to prevent duplicate requests."""
+    key = get_club_cache_key(club_id, week_offset)
+    if key in CLUB_CACHE:
+        CLUB_CACHE[key]["status"] = "fetching"
+    else:
+        CLUB_CACHE[key] = {"status": "fetching", "last_updated": 0}
+
+def store_club_data(club_id, week_offset, slots, etag=None):
+    key = get_club_cache_key(club_id, week_offset)
+    CLUB_CACHE[key] = {
+        "slots": slots,
+        "last_updated": time.time(),
+        "etag": etag,
+        "status": "fresh"
+    }
+
+def get_cached_club_slots(club_id, week_offset):
+    key = get_club_cache_key(club_id, week_offset)
+    entry = CLUB_CACHE.get(key)
+    if entry and entry.get("slots"):
+        return entry["slots"]
+    return None
 
 def clean_court_name(raw_name):
     """
@@ -82,78 +128,118 @@ def get_week_monday_epoch(week_offset=0):
     monday = now - timedelta(days=now.weekday())
     monday_midnight = monday.replace(hour=0, minute=0, second=0, microsecond=0)
     target_monday = monday_midnight + timedelta(weeks=week_offset)
-    return int(target_monday.timestamp()), target_monday
+    today_label = now.strftime("%A").replace("Monday", "Lunedì").replace("Tuesday", "Martedì") \
+        .replace("Wednesday", "Mercoledì").replace("Thursday", "Giovedì") \
+        .replace("Friday", "Venerdì").replace("Saturday", "Sabato").replace("Sunday", "Domenica")
+    return int(target_monday.timestamp()), target_monday, today_label
 
-def scrape_all_clubs(week_offset=0):
-    monday_epoch, target_monday = get_week_monday_epoch(week_offset)
+def scrape_club(club, week_offset):
+    """Scrape a single club for a given week. Returns (slots, etag)."""
+    monday_epoch, target_monday, _ = get_week_monday_epoch(week_offset)
     sunday_midnight = target_monday + timedelta(days=6)
     week_label = f"{target_monday.strftime('%d %b')} – {sunday_midnight.strftime('%d %b %Y')}"
     
     all_slots = []
-    for club in CLUBS:
-        try:
-            session = requests.Session()
-            session.headers.update(HEADERS)
-            index_url = club["base_url"] + "?_a=primopob.prenota_index"
-            session.get(index_url, timeout=10)
+    try:
+        session = requests.Session()
+        session.headers.update(HEADERS)
+        index_url = club["base_url"] + "?_a=primopob.prenota_index"
+        session.get(index_url, timeout=10)
 
-            for group_name in club["groups"]:
-                group_url = (
+        for group_name in club["groups"]:
+            group_url = (
+                club["base_url"]
+                + "?_a=primopob.prenota_week"
+                + "&filter_raggruppo=" + urllib.parse.quote_plus(group_name)
+                + f"&filter_epoch={monday_epoch}"
+            )
+            resp = session.get(group_url, headers={"Referer": index_url}, timeout=10)
+            soup = BeautifulSoup(resp.text, "html.parser")
+
+            courts = []
+            for a in soup.find_all("a"):
+                href = a.get("href", "")
+                if "filter_pcampo_id" in href:
+                    qs = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
+                    cid = qs.get("filter_pcampo_id", [None])[0]
+                    courts.append((a.get_text(strip=True), cid))
+
+            for cname, cid in courts:
+                court_url = (
                     club["base_url"]
-                    + "?_a=primopob.prenota_week"
-                    + "&filter_raggruppo=" + urllib.parse.quote_plus(group_name)
-                    + f"&filter_epoch={monday_epoch}"
+                    + f"?_a=primopob.prenota_week&filter_pcampo_id={cid}&filter_epoch={monday_epoch}"
                 )
-                resp = session.get(group_url, headers={"Referer": index_url}, timeout=10)
-                soup = BeautifulSoup(resp.text, "html.parser")
+                rc = session.get(court_url, headers={"Referer": index_url}, timeout=10)
+                sc = BeautifulSoup(rc.text, "html.parser")
 
-                courts = []
-                for a in soup.find_all("a"):
-                    href = a.get("href", "")
-                    if "filter_pcampo_id" in href:
-                        qs = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
-                        cid = qs.get("filter_pcampo_id", [None])[0]
-                        courts.append((a.get_text(strip=True), cid))
+                clean_name, court_badge = clean_court_name(cname)
 
-                for cname, cid in courts:
-                    court_url = (
-                        club["base_url"]
-                        + f"?_a=primopob.prenota_week&filter_pcampo_id={cid}&filter_epoch={monday_epoch}"
-                    )
-                    rc = session.get(court_url, headers={"Referer": index_url}, timeout=10)
-                    sc = BeautifulSoup(rc.text, "html.parser")
+                for col in sc.find_all("td", class_="cal_td"):
+                    dow = col.find("div", class_="cal_dow")
+                    day_text = dow.get_text(separator=" ", strip=True) if dow else ""
 
-                    clean_name, court_badge = clean_court_name(cname)
+                    for slot in col.find_all("div", class_="slot_ready"):
+                        ora_el = slot.find("div", class_="slot_ora")
+                        if not ora_el:
+                            continue
+                        time_str = ora_el.get_text(strip=True)
+                        epoch = slot.get("data-filter_epoch", "")
 
-                    for col in sc.find_all("td", class_="cal_td"):
-                        dow = col.find("div", class_="cal_dow")
-                        day_text = dow.get_text(separator=" ", strip=True) if dow else ""
+                        all_slots.append({
+                            "club_id": club["id"],
+                            "club": club["short"],
+                            "club_full": club["name"],
+                            "club_color": club["color"],
+                            "group": group_name,
+                            "court": clean_name,
+                            "court_detail": court_badge,
+                            "court_full": cname,
+                            "court_id": cid,
+                            "day": day_text,
+                            "time": time_str,
+                            "epoch": int(epoch) if epoch.isdigit() else 0,
+                            "booking_url": court_url
+                        })
+    except Exception as e:
+        logging.error(f"Errore scraping {club['name']} (week_offset={week_offset}): {e}")
+        raise
+    
+    return all_slots, None  # etag not available from these sites
 
-                        for slot in col.find_all("div", class_="slot_ready"):
-                            ora_el = slot.find("div", class_="slot_ora")
-                            if not ora_el:
-                                continue
-                            time_str = ora_el.get_text(strip=True)
-                            epoch = slot.get("data-filter_epoch", "")
-
-                            all_slots.append({
-                                "club_id": club["id"],
-                                "club": club["short"],
-                                "club_full": club["name"],
-                                "club_color": club["color"],
-                                "group": group_name,
-                                "court": clean_name,
-                                "court_detail": court_badge,
-                                "court_full": cname,
-                                "court_id": cid,
-                                "day": day_text,
-                                "time": time_str,
-                                "epoch": int(epoch) if epoch.isdigit() else 0,
-                                "booking_url": court_url
-                            })
+def scrape_all_clubs(week_offset=0):
+    """Scrape all clubs, using cache where fresh. Returns combined result."""
+    monday_epoch, target_monday, today_label = get_week_monday_epoch(week_offset)
+    sunday_midnight = target_monday + timedelta(days=6)
+    week_label = f"{target_monday.strftime('%d %b')} – {sunday_midnight.strftime('%d %b %Y')}"
+    
+    all_slots = []
+    stale_clubs = []
+    
+    # First pass: collect fresh cached data, identify stale clubs
+    for club in CLUBS:
+        if is_cache_fresh(club["id"], week_offset):
+            cached = get_cached_club_slots(club["id"], week_offset)
+            if cached:
+                all_slots.extend(cached)
+                continue
+        stale_clubs.append(club)
+    
+    # Second pass: fetch stale clubs
+    for club in stale_clubs:
+        try:
+            mark_club_fetching(club["id"], week_offset)
+            slots, etag = scrape_club(club, week_offset)
+            store_club_data(club["id"], week_offset, slots, etag)
+            all_slots.extend(slots)
         except Exception as e:
-            logging.error(f"Errore scraping {club['name']} (week_offset={week_offset}): {e}")
-
+            logging.error(f"Errore scraping {club['name']}: {e}")
+            # Try to serve stale data if available
+            if is_cache_usable(club["id"], week_offset):
+                cached = get_cached_club_slots(club["id"], week_offset)
+                if cached:
+                    all_slots.extend(cached)
+    
+    # Organize by day
     days_map = collections.OrderedDict()
     for s in all_slots:
         day_key = s["day"]
@@ -169,26 +255,61 @@ def scrape_all_clubs(week_offset=0):
     for d in sorted_days:
         d["slots"].sort(key=lambda x: (x["time"], x["club"], x["court"]))
 
+    now = datetime.now(tz=ROME_TZ)
+    today = now.date()
+    for d in sorted_days:
+        if d["epoch"]:
+            day_date = datetime.fromtimestamp(d["epoch"], tz=ROME_TZ).date()
+            d["is_past"] = day_date < today
+        else:
+            d["is_past"] = False
+
     return {
         "week_offset": week_offset,
         "week_label": week_label,
+        "today_day": today_label if week_offset == 0 else "",
         "days": sorted_days,
         "total_slots": len(all_slots),
         "clubs": [{"id": c["id"], "name": c["name"], "short": c["short"], "color": c["color"]} for c in CLUBS],
         "updated_at": datetime.now().strftime("%H:%M:%S"),
-        "current_epoch": int(datetime.now(tz=ROME_TZ).timestamp())
+        "current_epoch": int(now.timestamp()),
+        "_meta": {
+            "stale_clubs": [c["id"] for c in stale_clubs],
+            "cache_hits": len(CLUBS) - len(stale_clubs)
+        }
     }
 
+def refresh_club_async(club_id, week_offset):
+    """Background refresh for a single club. Called without blocking."""
+    club = next((c for c in CLUBS if c["id"] == club_id), None)
+    if not club:
+        return
+    try:
+        slots, etag = scrape_club(club, week_offset)
+        store_club_data(club_id, week_offset, slots, etag)
+    except Exception as e:
+        logging.error(f"Background refresh failed for {club_id}: {e}")
+
 def get_cached_data(week_offset=0, force=False):
-    now = time.time()
-    cached = CACHE.get(week_offset)
-    if force or cached is None or (now - cached["last_updated"] > CACHE_TTL):
-        data = scrape_all_clubs(week_offset)
-        CACHE[week_offset] = {
-            "data": data,
-            "last_updated": now
-        }
-    return CACHE[week_offset]["data"]
+    """Get data for a week, using cache. If force=True, mark all as stale."""
+    if force:
+        # Mark all clubs for this week as needing refresh
+        for club in CLUBS:
+            key = get_club_cache_key(club["id"], week_offset)
+            if key in CLUB_CACHE:
+                CLUB_CACHE[key]["status"] = "stale"
+    
+    # This will fetch stale clubs synchronously
+    data = scrape_all_clubs(week_offset)
+    
+    # Kick off background refresh for any still-stale clubs
+    for club in CLUBS:
+        key = get_club_cache_key(club["id"], week_offset)
+        entry = CLUB_CACHE.get(key)
+        if entry and entry.get("status") == "stale":
+            threading.Thread(target=refresh_club_async, args=(club["id"], week_offset), daemon=True).start()
+    
+    return data
 
 HTML_PAGE = """<!DOCTYPE html>
 <html lang="it">
@@ -220,11 +341,8 @@ HTML_PAGE = """<!DOCTYPE html>
             min-height: 100vh;
         }
 
-        /* Top Navigation Bar */
+        /* Top Navigation Bar (inside the sticky app-header) */
         .topbar {
-            position: sticky;
-            top: 0;
-            z-index: 10;
             background: var(--bg);
             display: flex;
             align-items: center;
@@ -247,6 +365,33 @@ HTML_PAGE = """<!DOCTYPE html>
             display: flex;
             align-items: center;
             gap: 0.4rem;
+        }
+        .week-btn {
+            background: var(--surface);
+            border: 1px solid var(--border);
+            color: var(--text-main);
+            padding: 0.35rem 0.65rem;
+            border-radius: 6px;
+            cursor: pointer;
+            font-size: 0.78rem;
+            font-weight: 600;
+            display: inline-flex;
+            align-items: center;
+            gap: 0.35rem;
+            transition: all 0.15s;
+            min-width: 72px;
+            justify-content: center;
+        }
+        .week-btn:hover { background: var(--surface-hover); border-color: #64748b; }
+        .week-btn:active { transform: scale(0.98); }
+        .week-btn-text { display: none; }
+        .week-btn-icon { font-size: 0.85rem; }
+        
+        @media (min-width: 480px) {
+            .week-btn-text { display: inline; }
+        }
+        @media (max-width: 479px) {
+            .week-btn { min-width: 56px; padding: 0.35rem 0.5rem; }
         }
         .nav-btn {
             background: var(--surface);
@@ -314,6 +459,34 @@ HTML_PAGE = """<!DOCTYPE html>
             display: inline-block;
         }
 
+        /* Single sticky header: week nav + filters + day-of-week row */
+        .app-header {
+            position: sticky;
+            top: 0;
+            z-index: 20;
+            background: var(--bg);
+            padding-bottom: 0.65rem;
+            margin-bottom: 0.65rem;
+            border-bottom: 1px solid var(--border);
+        }
+
+        /* Per-column day head: used only in the mobile stacked layout */
+        .day-col-head {
+            display: none;
+            background: #182234;
+            border-bottom: 1px solid var(--border);
+            border-radius: 10px 10px 0 0;
+            padding: 0.5rem 0.65rem;
+            position: sticky;
+            top: var(--hdr-h, 0px);
+            z-index: 5;
+            justify-content: space-between;
+            align-items: center;
+        }
+        .day-col-head.today {
+            border-bottom-color: var(--accent);
+        }
+
         /* 7 Columns Layout */
         .days-grid {
             display: grid;
@@ -328,25 +501,35 @@ HTML_PAGE = """<!DOCTYPE html>
             }
         }
 
-        .day-col {
-            background: var(--surface);
-            border: 1px solid var(--border);
-            border-radius: 10px;
-            display: flex;
-            flex-direction: column;
+        /* Day-of-week cells, aligned with the 7 columns */
+        .days-header {
+            display: grid;
+            grid-template-columns: repeat(7, minmax(145px, 1fr));
+            gap: 0.65rem;
+            margin-top: 0.65rem;
             overflow: hidden;
-            min-height: calc(100vh - 85px);
+            scrollbar-width: none;
         }
-        .day-header {
+        @media (max-width: 1150px) {
+            .days-header {
+                grid-template-columns: repeat(7, 160px);
+            }
+        }
+        .day-head-cell {
             background: #182234;
-            padding: 0.55rem 0.65rem;
-            border-bottom: 1px solid var(--border);
-            position: sticky;
-            top: 0;
-            z-index: 2;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 0.5rem 0.65rem;
             display: flex;
             justify-content: space-between;
             align-items: center;
+            cursor: pointer;
+            transition: all 0.15s;
+        }
+        .day-head-cell:hover { background: var(--surface-hover); }
+        .day-head-cell.today {
+            border-color: var(--accent);
+            box-shadow: inset 0 0 0 1px var(--accent);
         }
         .day-name {
             font-size: 0.84rem;
@@ -360,6 +543,16 @@ HTML_PAGE = """<!DOCTYPE html>
             background: rgba(56, 189, 248, 0.12);
             padding: 0.1rem 0.4rem;
             border-radius: 10px;
+            white-space: nowrap;
+        }
+
+        .day-col {
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: 10px;
+
+            min-height: calc(100vh - 140px);
+            scroll-margin-top: calc(var(--hdr-h, 0px) + 6px);
         }
 
         .day-slots {
@@ -368,6 +561,20 @@ HTML_PAGE = """<!DOCTYPE html>
             flex-direction: column;
             gap: 0.4rem;
             flex: 1;
+        }
+        /* Highlight today's column like its header cell */
+        .day-col.today {
+            border-color: var(--accent);
+        }
+        /* Past days of the current week: faded, no interaction emphasis */
+        .day-head-cell.past {
+            opacity: 0.45;
+        }
+        .day-col.past {
+            opacity: 0.35;
+        }
+        .day-col.past .slot-card:hover {
+            transform: none;
         }
 
         /* Balanced Clean Slot Card */
@@ -436,33 +643,129 @@ HTML_PAGE = """<!DOCTYPE html>
             font-size: 0.9rem;
             grid-column: 1 / -1;
         }
+
+        /* ===== Mobile: stacked day sections instead of horizontal strip ===== */
+        @media (max-width: 768px) {
+            body {
+                padding: 0.6rem 0.65rem 1.5rem;
+            }
+            .brand {
+                font-size: 0.98rem;
+            }
+            .topbar {
+                gap: 0.55rem;
+            }
+            .week-label {
+                font-size: 0.78rem;
+            }
+            .nav-btn {
+                padding: 0.45rem 0.8rem;
+                font-size: 0.9rem;
+            }
+            .controls {
+                flex-wrap: wrap;
+                margin-left: 0;
+                width: 100%;
+                row-gap: 0.4rem;
+            }
+            #club-filters, .controls > div:last-of-type {
+                flex-wrap: wrap;
+                row-gap: 0.4rem;
+            }
+            .filters-divider {
+                display: none;
+            }
+            .filter-pill {
+                padding: 0.35rem 0.75rem;
+                font-size: 0.82rem;
+            }
+
+            /* Stacked days, no horizontal scrolling.
+               Day-of-week chips stay as a compact selector strip. */
+            .days-header {
+                display: flex;
+                gap: 0.4rem;
+                margin-top: 0.55rem;
+                overflow-x: auto;
+                -webkit-overflow-scrolling: touch;
+            }
+            .day-head-cell {
+                flex: 0 0 auto;
+                gap: 0.45rem;
+                padding: 0.4rem 0.75rem;
+                border-radius: 16px;
+            }
+            .day-head-cell.active {
+                background: #2563eb;
+                border-color: #3b82f6;
+            }
+            .days-grid {
+                grid-template-columns: 1fr;
+                gap: 0.8rem;
+                overflow-x: visible;
+            }
+            .day-col {
+                min-height: auto;
+                scroll-margin-top: calc(var(--hdr-h, 0px) + 6px);
+            }
+            .day-col-head {
+                display: flex;
+            }
+
+            /* Touch-friendly slot cards */
+            .slot-card {
+                padding: 0.6rem 0.7rem;
+                gap: 0.35rem;
+            }
+            .slot-time {
+                font-size: 1.05rem;
+            }
+            .slot-bottom {
+                font-size: 0.82rem;
+            }
+            .empty-day {
+                padding: 1.5rem 0.5rem;
+            }
+        }
     </style>
 </head>
 <body>
 
-<div class="topbar">
-    <div class="brand">🎾 Campi Liberi</div>
+<!-- Single Header Component: week selection, circolo filters, day-of-week row -->
+<div class="app-header">
+    <div class="topbar">
+        <div class="brand">🎾 Campi Liberi</div>
 
-    <div class="week-nav">
-        <button class="nav-btn" onclick="changeWeek(-1)" title="Settimana precedente">◀</button>
-        <div class="week-label">
-            <span id="week-label">Caricamento...</span>
-            <span class="week-tag" id="week-tag" style="display:none;">Oggi</span>
+        <div class="week-nav">
+            <button class="nav-btn week-btn" onclick="changeWeek(-1)" title="Settimana precedente">
+                <span class="week-btn-icon">◀</span>
+                <span class="week-btn-text">Prec.</span>
+            </button>
+            <div class="week-label">
+                <span id="week-label">Caricamento...</span>
+                <span class="week-tag" id="week-tag" style="display:none;">Questa sett.</span>
+            </div>
+            <button class="nav-btn week-btn" onclick="changeWeek(1)" title="Settimana successiva">
+                <span class="week-btn-text">Succ.</span>
+                <span class="week-btn-icon">▶</span>
+            </button>
         </div>
-        <button class="nav-btn" onclick="changeWeek(1)" title="Settimana successiva">▶</button>
+
+        <!-- Filters -->
+        <div class="controls">
+            <div style="display:flex; gap:0.3rem;" id="club-filters"></div>
+            <div class="filters-divider" style="height:14px; width:1px; background:var(--border); margin:0 0.2rem;"></div>
+            <div style="display:flex; gap:0.3rem;">
+                <div class="filter-pill active" onclick="setTimeFilter('all', this)">Tutti</div>
+                <div class="filter-pill" onclick="setTimeFilter('lunch', this)">12-14:30</div>
+                <div class="filter-pill" onclick="setTimeFilter('evening', this)">Dalle 18:00</div>
+            </div>
+            <button class="nav-btn" id="refresh-btn" onclick="loadData(true)" title="Ricarica disponibilità">🔄</button>
+        </div>
     </div>
 
-    <!-- Filters -->
-    <div class="controls">
-        <div style="display:flex; gap:0.3rem;" id="club-filters"></div>
-        <div style="height:14px; width:1px; background:var(--border); margin:0 0.2rem;"></div>
-        <div style="display:flex; gap:0.3rem;">
-            <div class="filter-pill active" onclick="setTimeFilter('all', this)">Tutti</div>
-            <div class="filter-pill" onclick="setTimeFilter('lunch', this)">12-14:30</div>
-            <div class="filter-pill" onclick="setTimeFilter('evening', this)">Dalle 18:00</div>
-        </div>
-        <button class="nav-btn" id="refresh-btn" onclick="loadData(true)" title="Ricarica disponibilità">🔄</button>
-    </div>
+    <!-- Day of week row, aligned with the 7 columns -->
+    <div class="days-header" id="days-header"></div>
 </div>
 
 <!-- 7 Day Columns -->
@@ -476,17 +779,28 @@ let state = {
     data: null,
     selectedClub: 'all',
     timeFilter: 'all',
-    currentEpoch: 0
+    currentEpoch: 0,
+    prefetchCache: {}, // {weekOffset: data}
+    prefetchInFlight: new Set()
 };
 
-async function loadData(force = false) {
+async function loadData(force = false, usePrefetch = true) {
     const btn = document.getElementById('refresh-btn');
     btn.disabled = true;
     btn.innerText = '⏳';
 
     try {
-        const resp = await fetch(`/api/slots?week=${state.weekOffset}` + (force ? '&force=1' : ''));
-        const json = await resp.json();
+        let json;
+        
+        // Use prefetched data if available and not forcing refresh
+        if (usePrefetch && !force && state.prefetchCache[state.weekOffset]) {
+            json = state.prefetchCache[state.weekOffset];
+            delete state.prefetchCache[state.weekOffset]; // consume it
+        } else {
+            const resp = await fetch(`/api/slots?week=${state.weekOffset}` + (force ? '&force=1' : ''));
+            json = await resp.json();
+        }
+        
         state.data = json;
         state.currentEpoch = json.current_epoch || 0;
         
@@ -501,9 +815,13 @@ async function loadData(force = false) {
 
         renderClubFilters();
         renderColumns();
-
-        // Pre-load next week in background for instant navigation
-        preloadNextWeek();
+        setHeaderVar();
+        
+        // Prefetch adjacent weeks in background
+        if (!force) {
+            prefetchWeek(state.weekOffset - 1);
+            prefetchWeek(state.weekOffset + 1);
+        }
     } catch (err) {
         document.getElementById('columns-container').innerHTML = '<div class="loading-box" style="color:#ef4444;">Errore di caricamento. Riprova.</div>';
     } finally {
@@ -512,21 +830,29 @@ async function loadData(force = false) {
     }
 }
 
-function preloadNextWeek() {
-    const nextWeek = state.weekOffset + 1;
-    // Only preload if not already cached (avoid redundant requests)
-    if (!window.preloadedWeeks) window.preloadedWeeks = new Set();
-    if (window.preloadedWeeks.has(nextWeek)) return;
+async function prefetchWeek(weekOffset) {
+    // Skip if already cached, in flight, or too far (limit to ±2 weeks)
+    if (Math.abs(weekOffset) > 2) return;
+    if (state.prefetchCache[weekOffset] || state.prefetchInFlight.has(weekOffset)) return;
     
-    window.preloadedWeeks.add(nextWeek);
-    fetch(`/api/slots?week=${nextWeek}`, { priority: 'low' }).catch(() => {
-        window.preloadedWeeks.delete(nextWeek);
-    });
+    state.prefetchInFlight.add(weekOffset);
+    try {
+        const resp = await fetch(`/api/slots?week=${weekOffset}`, { priority: 'low' });
+        const json = await resp.json();
+        state.prefetchCache[weekOffset] = json;
+    } catch (e) {
+        // Silent fail for prefetch
+    } finally {
+        state.prefetchInFlight.delete(weekOffset);
+    }
 }
 
 function changeWeek(delta) {
-    state.weekOffset += delta;
-    loadData(false);
+    const newOffset = state.weekOffset + delta;
+    // If prefetched, instant switch; otherwise load normally
+    const hasPrefetch = state.prefetchCache[newOffset];
+    state.weekOffset = newOffset;
+    loadData(false, hasPrefetch);
 }
 
 function renderClubFilters() {
@@ -554,6 +880,13 @@ function setTimeFilter(filter, el) {
     renderColumns();
 }
 
+function shortDayName(fullDay) {
+    return fullDay.replace('Lunedì', 'Lun').replace('Martedì', 'Mar')
+                  .replace('Mercoledì', 'Mer').replace('Giovedì', 'Gio')
+                  .replace('Venerdì', 'Ven').replace('Sabato', 'Sab')
+                  .replace('Domenica', 'Dom');
+}
+
 function getFilteredSlots(daySlots, dayEpoch) {
     return daySlots.filter(s => {
         if (state.selectedClub !== 'all' && s.club_id !== state.selectedClub) return false;
@@ -572,27 +905,45 @@ function getFilteredSlots(daySlots, dayEpoch) {
     });
 }
 
+/* Single header component for the day-of-week row */
+function renderDayHeaders() {
+    const cont = document.getElementById('days-header');
+    if (!state.data || !state.data.days.length) {
+        cont.innerHTML = '';
+        return;
+    }
+
+    let html = '';
+    state.data.days.forEach((d, i) => {
+        const slots = getFilteredSlots(d.slots, d.epoch);
+        const isToday = state.data.today_day === d.day;
+        const isPast = d.is_past ? ' past' : '';
+
+        html += `
+        <div class="day-head-cell${isToday ? ' today' : ''}${isPast}" onclick="jumpToDay(${i})">
+            <span class="day-name">${shortDayName(d.day)}</span>
+        </div>`;
+    });
+
+    cont.innerHTML = html;
+}
+
 function renderColumns() {
     const cont = document.getElementById('columns-container');
+    renderDayHeaders();
     if (!state.data || !state.data.days.length) {
         cont.innerHTML = '<div class="loading-box">Nessuna disponibilità.</div>';
         return;
     }
 
     let html = '';
-    for (const d of state.data.days) {
+    state.data.days.forEach((d, i) => {
         const slots = getFilteredSlots(d.slots, d.epoch);
-        
-        let shortDay = d.day.replace('Lunedì', 'Lun').replace('Martedì', 'Mar')
-                            .replace('Mercoledì', 'Mer').replace('Giovedì', 'Gio')
-                            .replace('Venerdì', 'Ven').replace('Sabato', 'Sab')
-                            .replace('Domenica', 'Dom');
 
         html += `
-        <div class="day-col">
-            <div class="day-header">
-                <span class="day-name">${shortDay}</span>
-                <span class="day-count">${slots.length} liberi</span>
+        <div class="day-col${state.data.today_day === d.day ? ' today' : ''}${d.is_past ? ' past' : ''}" id="day-col-${i}">
+            <div class="day-col-head${state.data.today_day === d.day ? ' today' : ''}">
+                <span class="day-name">${shortDayName(d.day)}</span>
             </div>
             <div class="day-slots">`;
 
@@ -619,12 +970,89 @@ function renderColumns() {
         html += `
             </div>
         </div>`;
-    }
+    });
 
     cont.innerHTML = html;
 }
 
-document.addEventListener('DOMContentLoaded', () => loadData(false));
+/* Tap a day chip: scroll that day into view (stacked on mobile, horizontal on desktop) */
+function jumpToDay(idx) {
+    const col = document.getElementById('day-col-' + idx);
+    if (!col) return;
+    if (window.innerWidth <= 768) {
+        col.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } else {
+        const board = document.getElementById('columns-container');
+        board.scrollTo({ left: col.offsetLeft - board.offsetLeft, behavior: 'smooth' });
+    }
+}
+
+/* Scrollspy: highlight the chip of the day currently in view (mobile) */
+function updateActiveDay() {
+    if (window.innerWidth > 768 || !state.data || !state.data.days.length) return;
+    const head = document.getElementById('days-header');
+    if (!head) return;
+    const hdrH = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--hdr-h')) || 0;
+    const cells = Array.from(head.children);
+    let active = -1;
+    document.querySelectorAll('.days-grid .day-col').forEach((col, i) => {
+        if (col.getBoundingClientRect().top - (hdrH + 60) <= 0) active = i;
+    });
+    cells.forEach((c, i) => c.classList.toggle('active', active !== -1 && i === active));
+    if (active !== -1) {
+        const chip = cells[active];
+        const visible = chip.offsetLeft >= head.scrollLeft && chip.offsetLeft + chip.offsetWidth <= head.scrollLeft + head.clientWidth;
+        if (!visible) head.scrollTo({ left: chip.offsetLeft - 12, behavior: 'smooth' });
+    }
+}
+window.addEventListener('scroll', updateActiveDay, { passive: true });
+
+/* Keep the sticky app-header height available to layered sticky elements */
+function setHeaderVar() {
+    const h = document.querySelector('.app-header');
+    if (h) document.documentElement.style.setProperty('--hdr-h', h.offsetHeight + 'px');
+}
+window.addEventListener('resize', setHeaderVar);
+
+/* Sync the day-name row when the 7-column strip scrolls horizontally (tablet) */
+function setupScrollSync() {
+    const board = document.getElementById('columns-container');
+    const dayHead = document.getElementById('days-header');
+    board.addEventListener('scroll', () => {
+        if (dayHead) dayHead.scrollLeft = board.scrollLeft;
+    }, { passive: true });
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+    setupScrollSync();
+    setupSwipeNav();
+    loadData(false);
+});
+
+/* Touch swipe to change week (mobile) */
+function setupSwipeNav() {
+    let startX = 0;
+    let startY = 0;
+    const grid = document.getElementById('columns-container');
+    
+    grid.addEventListener('touchstart', (e) => {
+        startX = e.touches[0].clientX;
+        startY = e.touches[0].clientY;
+    }, { passive: true });
+    
+    grid.addEventListener('touchend', (e) => {
+        if (!startX) return;
+        const dx = e.changedTouches[0].clientX - startX;
+        const dy = e.changedTouches[0].clientY - startY;
+        startX = 0;
+        
+        // Horizontal swipe > 50px, more horizontal than vertical
+        if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+            if (dx < 0) changeWeek(1);   // swipe left -> next week
+            else changeWeek(-1);         // swipe right -> prev week
+        }
+    }, { passive: true });
+}
 </script>
 </body>
 </html>
