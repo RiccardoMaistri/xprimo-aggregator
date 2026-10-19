@@ -57,8 +57,8 @@ HEADERS = {
 
 # Per-club cache with metadata for delta updates
 CLUB_CACHE = {}  # {(club_id, week_offset): {"slots": [...], "last_updated": ts, "etag": str, "status": "fresh|stale|fetching"}}
-CACHE_TTL = 180  # 3 minutes - fresh
-STALE_TTL = 600  # 10 minutes - serve stale while background refresh
+CACHE_TTL = 900   # 15 minutes - fresh
+STALE_TTL = 1800  # 30 minutes - serve stale while background refresh
 CACHE_LOCK = threading.RLock()
 WEEK_LAST_ACCESSED = {}  # {week_offset: timestamp}
 
