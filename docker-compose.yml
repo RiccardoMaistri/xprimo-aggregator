@@ -4,7 +4,7 @@ services:
     container_name: xprimo-aggregator
     restart: unless-stopped
     ports:
-      - "100.104.108.25:9092:8080"
+      - "127.0.0.1:9092:8080"
     environment:
       - TZ=Europe/Rome
     networks:
