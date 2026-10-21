@@ -26,9 +26,14 @@ CLUBS = [
         "groups": ["Tennis p.za Venezia"]
     },
     {
-        "name": "GS Argentario",
+        "name": "Argentario (Cognola)",
         "base_url": "https://primo.gsargentario.it/it/prenota/",
-        "groups": ["1. tennis Cognola", "2. tennis Lavis"]
+        "groups": ["1. tennis Cognola"]
+    },
+    {
+        "name": "Argentario (Lavis)",
+        "base_url": "https://primo.gsargentario.it/it/prenota/",
+        "groups": ["2. tennis Lavis"]
     }
 ]
 

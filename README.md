@@ -52,7 +52,8 @@ Nell'endpoint `_a=primopob.prenota_week`:
 | :--- | :--- | :--- | :--- |
 | **ATA Battisti Trento** | `https://www.ataprenota.it/it/prenota/` | `Campi all'aperto`, `Campi Indoor`, `Pickleball all'aperto`, `Padel indoor` | 2355 (C01), 2357 (C02), 2359 (C03), 2365 (C09), 2366 (C10)... |
 | **Tennis Club Trento** | `https://www.prenotatennistrento.it/it/prenota/` | `Tennis p.za Venezia` | 2014 (C1), 2016 (C2), 2017 (C3), 2018 (C4) |
-| **GS Argentario** | `https://primo.gsargentario.it/it/prenota/` | `1. tennis Cognola`, `2. tennis Lavis`, `3. squash Cognola`, `4. pickleball Cognola` | Cognola: 1 (C1), 2 (C2), 3 (C3 Scoperto), 20 (C4) |
+| **Argentario - Cognola** | `https://primo.gsargentario.it/it/prenota/` | `1. tennis Cognola` | 1 (C1), 2 (C2), 3 (C3 Scoperto), 20 (C4) |
+| **Argentario - Lavis** | `https://primo.gsargentario.it/it/prenota/` | `2. tennis Lavis` | 474278 (C5 Coperto), 474279 (C6 Coperto) |
 
 ---
 
