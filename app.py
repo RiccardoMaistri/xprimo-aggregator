@@ -794,36 +794,49 @@ HTML_PAGE = """<!DOCTYPE html>
                 font-size: 0.82rem;
             }
 
-            /* Stacked days, no horizontal scrolling.
-               Day-of-week chips stay as a compact selector strip. */
+            /* Day-of-week chips selector strip on mobile */
             .days-header {
                 display: flex;
                 gap: 0.4rem;
                 margin-top: 0.55rem;
                 overflow-x: auto;
                 -webkit-overflow-scrolling: touch;
+                padding-bottom: 2px;
             }
             .day-head-cell {
                 flex: 0 0 auto;
                 gap: 0.45rem;
-                padding: 0.4rem 0.75rem;
-                border-radius: 16px;
+                padding: 0.45rem 0.75rem;
+                border-radius: 12px;
             }
             .day-head-cell.active {
                 background: #2563eb;
                 border-color: #3b82f6;
+                box-shadow: 0 2px 8px rgba(37, 99, 235, 0.4);
+            }
+            .day-head-cell.active .day-name {
+                color: #ffffff;
+            }
+            .day-head-cell.active .day-count {
+                background: rgba(255, 255, 255, 0.25);
+                color: #ffffff;
             }
             .days-grid {
                 grid-template-columns: 1fr;
                 gap: 0.8rem;
                 overflow-x: visible;
             }
+            /* Show ONLY active day column on mobile */
             .day-col {
+                display: none;
                 min-height: auto;
                 scroll-margin-top: calc(var(--hdr-h, 0px) + 6px);
             }
+            .day-col.active {
+                display: block;
+            }
             .day-col-head {
-                display: flex;
+                display: none;
             }
 
             /* Touch-friendly slot cards */
@@ -838,7 +851,9 @@ HTML_PAGE = """<!DOCTYPE html>
                 font-size: 0.82rem;
             }
             .empty-day {
-                padding: 1.5rem 0.5rem;
+                padding: 2.5rem 0.5rem;
+                font-size: 0.88rem;
+                color: var(--text-muted);
             }
         }
     </style>
@@ -894,6 +909,7 @@ let state = {
     selectedClub: 'all',
     timeFilter: 'all',
     currentEpoch: 0,
+    selectedDayIndex: undefined,
     prefetchCache: {}, // {weekOffset: data}
     prefetchInFlight: new Set()
 };
@@ -992,6 +1008,7 @@ function changeWeek(delta) {
     // If prefetched, instant switch; otherwise load normally
     const hasPrefetch = state.prefetchCache[newOffset];
     state.weekOffset = newOffset;
+    state.selectedDayIndex = undefined;
     loadData(false, hasPrefetch);
 }
 
@@ -1045,6 +1062,27 @@ function getFilteredSlots(daySlots, dayEpoch) {
     });
 }
 
+function initSelectedDay() {
+    if (!state.data || !state.data.days || !state.data.days.length) {
+        state.selectedDayIndex = 0;
+        return;
+    }
+    // Keep current selection if valid
+    if (state.selectedDayIndex !== undefined && state.selectedDayIndex >= 0 && state.selectedDayIndex < state.data.days.length) {
+        return;
+    }
+    // Otherwise select today's index if present
+    if (state.data.today_day) {
+        const todayIdx = state.data.days.findIndex(d => d.day === state.data.today_day);
+        if (todayIdx !== -1) {
+            state.selectedDayIndex = todayIdx;
+            return;
+        }
+    }
+    // Default to the first day of the week
+    state.selectedDayIndex = 0;
+}
+
 /* Single header component for the day-of-week row */
 function renderDayHeaders() {
     const cont = document.getElementById('days-header');
@@ -1053,15 +1091,20 @@ function renderDayHeaders() {
         return;
     }
 
+    initSelectedDay();
+
     let html = '';
     state.data.days.forEach((d, i) => {
         const slots = getFilteredSlots(d.slots, d.epoch);
         const isToday = state.data.today_day === d.day;
         const isPast = d.is_past ? ' past' : '';
+        const isActive = (i === state.selectedDayIndex) ? ' active' : '';
+        const countBadge = slots.length > 0 ? `<span class="day-count">${slots.length}</span>` : '';
 
         html += `
-        <div class="day-head-cell${isToday ? ' today' : ''}${isPast}" onclick="jumpToDay(${i})">
+        <div class="day-head-cell${isToday ? ' today' : ''}${isPast}${isActive}" id="day-chip-${i}" onclick="selectDay(${i})">
             <span class="day-name">${shortDayName(d.day)}</span>
+            ${countBadge}
         </div>`;
     });
 
@@ -1079,16 +1122,17 @@ function renderColumns() {
     let html = '';
     state.data.days.forEach((d, i) => {
         const slots = getFilteredSlots(d.slots, d.epoch);
+        const isActive = (i === state.selectedDayIndex) ? ' active' : '';
 
         html += `
-        <div class="day-col${state.data.today_day === d.day ? ' today' : ''}${d.is_past ? ' past' : ''}" id="day-col-${i}">
+        <div class="day-col${state.data.today_day === d.day ? ' today' : ''}${d.is_past ? ' past' : ''}${isActive}" id="day-col-${i}">
             <div class="day-col-head${state.data.today_day === d.day ? ' today' : ''}">
                 <span class="day-name">${shortDayName(d.day)}</span>
             </div>
             <div class="day-slots">`;
 
         if (!slots.length) {
-            html += `<div class="empty-day">Nessun campo libero</div>`;
+            html += `<div class="empty-day">Nessun campo libero per questo giorno</div>`;
         } else {
             for (const s of slots) {
                 html += `
@@ -1113,39 +1157,54 @@ function renderColumns() {
     });
 
     cont.innerHTML = html;
+    scrollChipIntoView(state.selectedDayIndex);
 }
 
-/* Tap a day chip: scroll that day into view (stacked on mobile, horizontal on desktop) */
-function jumpToDay(idx) {
-    const col = document.getElementById('day-col-' + idx);
-    if (!col) return;
-    if (window.innerWidth <= 768) {
-        col.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    } else {
+/* Select active day */
+function selectDay(idx) {
+    if (!state.data || !state.data.days || idx < 0 || idx >= state.data.days.length) return;
+    state.selectedDayIndex = idx;
+
+    // Update day header chips active state
+    const chips = document.querySelectorAll('#days-header .day-head-cell');
+    chips.forEach((chip, i) => {
+        chip.classList.toggle('active', i === idx);
+    });
+
+    // Update day columns active state
+    const cols = document.querySelectorAll('#columns-container .day-col');
+    cols.forEach((col, i) => {
+        col.classList.toggle('active', i === idx);
+    });
+
+    scrollChipIntoView(idx);
+
+    if (window.innerWidth > 768) {
         const board = document.getElementById('columns-container');
-        board.scrollTo({ left: col.offsetLeft - board.offsetLeft, behavior: 'smooth' });
+        const targetCol = document.getElementById('day-col-' + idx);
+        if (board && targetCol) {
+            board.scrollTo({ left: targetCol.offsetLeft - board.offsetLeft, behavior: 'smooth' });
+        }
     }
 }
 
-/* Scrollspy: highlight the chip of the day currently in view (mobile) */
-function updateActiveDay() {
-    if (window.innerWidth > 768 || !state.data || !state.data.days.length) return;
+function scrollChipIntoView(idx) {
     const head = document.getElementById('days-header');
     if (!head) return;
-    const hdrH = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--hdr-h')) || 0;
-    const cells = Array.from(head.children);
-    let active = -1;
-    document.querySelectorAll('.days-grid .day-col').forEach((col, i) => {
-        if (col.getBoundingClientRect().top - (hdrH + 60) <= 0) active = i;
-    });
-    cells.forEach((c, i) => c.classList.toggle('active', active !== -1 && i === active));
-    if (active !== -1) {
-        const chip = cells[active];
-        const visible = chip.offsetLeft >= head.scrollLeft && chip.offsetLeft + chip.offsetWidth <= head.scrollLeft + head.clientWidth;
-        if (!visible) head.scrollTo({ left: chip.offsetLeft - 12, behavior: 'smooth' });
+    const chip = document.getElementById(`day-chip-${idx}`);
+    if (chip) {
+        const chipLeft = chip.offsetLeft;
+        const chipRight = chipLeft + chip.offsetWidth;
+        const containerLeft = head.scrollLeft;
+        const containerRight = containerLeft + head.clientWidth;
+
+        if (chipLeft < containerLeft) {
+            head.scrollTo({ left: chipLeft - 12, behavior: 'smooth' });
+        } else if (chipRight > containerRight) {
+            head.scrollTo({ left: chipRight - head.clientWidth + 12, behavior: 'smooth' });
+        }
     }
 }
-window.addEventListener('scroll', updateActiveDay, { passive: true });
 
 /* Keep the sticky app-header height available to layered sticky elements */
 function setHeaderVar() {
@@ -1169,11 +1228,12 @@ document.addEventListener('DOMContentLoaded', () => {
     loadData(false);
 });
 
-/* Touch swipe to change week (mobile) */
+/* Touch swipe to change selected day or week (mobile) */
 function setupSwipeNav() {
     let startX = 0;
     let startY = 0;
     const grid = document.getElementById('columns-container');
+    if (!grid) return;
     
     grid.addEventListener('touchstart', (e) => {
         startX = e.touches[0].clientX;
@@ -1188,8 +1248,20 @@ function setupSwipeNav() {
         
         // Horizontal swipe > 50px, more horizontal than vertical
         if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.5) {
-            if (dx < 0) changeWeek(1);   // swipe left -> next week
-            else changeWeek(-1);         // swipe right -> prev week
+            if (window.innerWidth <= 768 && state.data && state.data.days) {
+                if (dx < 0 && state.selectedDayIndex < state.data.days.length - 1) {
+                    selectDay(state.selectedDayIndex + 1); // swipe left -> next day
+                } else if (dx > 0 && state.selectedDayIndex > 0) {
+                    selectDay(state.selectedDayIndex - 1); // swipe right -> prev day
+                } else if (dx < 0 && state.selectedDayIndex === state.data.days.length - 1) {
+                    changeWeek(1); // end of week -> next week
+                } else if (dx > 0 && state.selectedDayIndex === 0) {
+                    changeWeek(-1); // start of week -> prev week
+                }
+            } else {
+                if (dx < 0) changeWeek(1);
+                else changeWeek(-1);
+            }
         }
     }, { passive: true });
 }
