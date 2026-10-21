@@ -1400,9 +1400,14 @@ function getFilteredSlots(daySlots, dayEpoch) {
             const h = parseInt(s.time.split(':')[0], 10);
             if (h < 12 || h > 14) return false;
         }
-        // Hide past slots for current day (weekOffset === 0)
+        // Hide past slots for today (weekOffset === 0)
+        // s.epoch is the day's midnight epoch, so combine with slot time
         if (state.weekOffset === 0 && dayEpoch && state.currentEpoch) {
-            if (s.epoch < state.currentEpoch) return false;
+            const parts = s.time.split(':');
+            const slotH = parseInt(parts[0], 10) || 0;
+            const slotM = parseInt(parts[1], 10) || 0;
+            const slotEpoch = dayEpoch + slotH * 3600 + slotM * 60;
+            if (slotEpoch < state.currentEpoch) return false;
         }
         return true;
     });
