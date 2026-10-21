@@ -6,6 +6,7 @@ Clean, Balanced Modern Web UI & Aggregator for Tennis Courts (xPrimo / Artico).
 
 import collections
 import concurrent.futures
+import gzip
 import http.server
 import json
 import logging
@@ -43,12 +44,20 @@ CLUBS = [
         "groups": ["Tennis p.za Venezia"]
     },
     {
-        "id": "argentario",
-        "name": "GS Argentario",
-        "short": "ARG",
+        "id": "cognola",
+        "name": "Argentario Cognola",
+        "short": "Cognola",
         "color": "#f59e0b", # amber
         "base_url": "https://primo.gsargentario.it/it/prenota/",
-        "groups": ["1. tennis Cognola", "2. tennis Lavis"]
+        "groups": ["1. tennis Cognola"]
+    },
+    {
+        "id": "lavis",
+        "name": "Argentario Lavis",
+        "short": "Lavis",
+        "color": "#a855f7", # purple
+        "base_url": "https://primo.gsargentario.it/it/prenota/",
+        "groups": ["2. tennis Lavis"]
     }
 ]
 
@@ -143,7 +152,7 @@ def get_week_monday_epoch(week_offset=0):
     return int(target_monday.timestamp()), target_monday, today_label
 
 def scrape_club(club, week_offset):
-    """Scrape a single club for a given week using concurrent per-court requests. Returns (slots, etag)."""
+    """Scrape a single club for a given week using persistent session pooling & concurrent per-court requests. Returns (slots, etag)."""
     monday_epoch, target_monday, _ = get_week_monday_epoch(week_offset)
     sunday_midnight = target_monday + timedelta(days=6)
     week_label = f"{target_monday.strftime('%d %b')} – {sunday_midnight.strftime('%d %b %Y')}"
@@ -151,7 +160,11 @@ def scrape_club(club, week_offset):
     all_slots = []
     try:
         session = requests.Session()
+        adapter = requests.adapters.HTTPAdapter(pool_connections=8, pool_maxsize=8, max_retries=2)
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
         session.headers.update(HEADERS)
+
         index_url = club["base_url"] + "?_a=primopob.prenota_index"
         session.get(index_url, timeout=10)
 
@@ -165,8 +178,9 @@ def scrape_club(club, week_offset):
             resp = session.get(group_url, headers={"Referer": index_url}, timeout=10)
             soup = BeautifulSoup(resp.text, "html.parser")
 
-            # Discover courts from navigation links
+            # Discover courts and active selected court from navigation links
             courts = []  # list of (cname, cid, clean_name, court_badge)
+            active_cid = None
             for a in soup.find_all("a"):
                 href = a.get("href", "")
                 if "filter_pcampo_id" in href:
@@ -176,23 +190,13 @@ def scrape_club(club, week_offset):
                     if cid:
                         clean_name, court_badge = clean_court_name(cname)
                         courts.append((cname, cid, clean_name, court_badge))
+                        if "selected" in a.get("class", []):
+                            active_cid = cid
 
             if not courts:
                 continue
 
-            # Fetch all court pages concurrently
-            def fetch_court(cname, cid, clean_name, court_badge):
-                court_url = (
-                    club["base_url"]
-                    + f"?_a=primopob.prenota_week&filter_pcampo_id={cid}&filter_epoch={monday_epoch}"
-                )
-                # Each thread needs its own session for thread safety
-                court_session = requests.Session()
-                court_session.headers.update(HEADERS)
-                court_session.get(index_url, timeout=10)  # Initialize session
-                rc = court_session.get(court_url, headers={"Referer": index_url}, timeout=10)
-                sc = BeautifulSoup(rc.text, "html.parser")
-
+            def parse_slots_from_soup(sc, cname, cid, clean_name, court_badge, court_url):
                 court_slots = []
                 for col in sc.find_all("td", class_="cal_td"):
                     dow = col.find("div", class_="cal_dow")
@@ -222,19 +226,29 @@ def scrape_club(club, week_offset):
                         })
                 return court_slots
 
-            # Execute concurrent requests (max 8 workers to avoid overwhelming the server)
-            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
-                future_to_court = {
-                    executor.submit(fetch_court, cname, cid, clean_name, court_badge): (cname, cid)
-                    for cname, cid, clean_name, court_badge in courts
-                }
-                for future in concurrent.futures.as_completed(future_to_court):
-                    cname, cid = future_to_court[future]
-                    try:
-                        court_slots = future.result()
+            # If the group response already rendered the active court's calendar, parse it directly (saves 1 HTTP call)
+            courts_to_fetch = []
+            for cname, cid, clean_name, court_badge in courts:
+                court_url = (
+                    club["base_url"]
+                    + f"?_a=primopob.prenota_week&filter_pcampo_id={cid}&filter_epoch={monday_epoch}"
+                )
+                if cid == active_cid:
+                    all_slots.extend(parse_slots_from_soup(soup, cname, cid, clean_name, court_badge, court_url))
+                else:
+                    courts_to_fetch.append((cname, cid, clean_name, court_badge, court_url))
+
+            # Concurrently fetch remaining courts with the shared Keep-Alive session
+            def fetch_court(item):
+                cname, cid, clean_name, court_badge, court_url = item
+                rc = session.get(court_url, headers={"Referer": index_url}, timeout=10)
+                sc = BeautifulSoup(rc.text, "html.parser")
+                return parse_slots_from_soup(sc, cname, cid, clean_name, court_badge, court_url)
+
+            if courts_to_fetch:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(courts_to_fetch), 6)) as executor:
+                    for court_slots in executor.map(fetch_court, courts_to_fetch):
                         all_slots.extend(court_slots)
-                    except Exception as e:
-                        logging.error(f"Errore scraping {club['name']} - {cname} ({cid}): {e}")
     except Exception as e:
         logging.error(f"Errore scraping {club['name']} (week_offset={week_offset}): {e}")
         raise
@@ -283,20 +297,23 @@ def scrape_all_clubs(week_offset=0, force=False):
                 continue
         clubs_to_fetch_sync.append(club)
     
-    # Synchronously fetch only if force=True or no usable cache is available
-    for club in clubs_to_fetch_sync:
-        try:
-            mark_club_fetching(club["id"], week_offset)
-            slots, etag = scrape_club(club, week_offset)
-            store_club_data(club["id"], week_offset, slots, etag)
-            all_slots.extend(slots)
-        except Exception as e:
-            logging.error(f"Errore scraping {club['name']}: {e}")
-            # Try to serve stale data if available
-            if is_cache_usable(club["id"], week_offset):
-                cached = get_cached_club_slots(club["id"], week_offset)
-                if cached:
-                    all_slots.extend(cached)
+    # Synchronously fetch missing clubs in parallel
+    if clubs_to_fetch_sync:
+        def fetch_sync_club(club_item):
+            try:
+                mark_club_fetching(club_item["id"], week_offset)
+                slots, etag = scrape_club(club_item, week_offset)
+                store_club_data(club_item["id"], week_offset, slots, etag)
+                return slots
+            except Exception as e:
+                logging.error(f"Errore scraping {club_item['name']}: {e}")
+                if is_cache_usable(club_item["id"], week_offset):
+                    return get_cached_club_slots(club_item["id"], week_offset) or []
+                return []
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(clubs_to_fetch_sync), 4)) as ex:
+            for club_slots in ex.map(fetch_sync_club, clubs_to_fetch_sync):
+                all_slots.extend(club_slots)
     
     # Organize by day
     days_map = collections.OrderedDict()
@@ -1706,14 +1723,33 @@ function setupSwipeNav() {
 """
 
 class SimpleAggregatorHandler(http.server.BaseHTTPRequestHandler):
+    def _send_compressed_response(self, content_bytes, content_type="text/html; charset=utf-8", extra_headers=None):
+        extra_headers = extra_headers or {}
+        accept_encoding = self.headers.get("Accept-Encoding", "")
+        if "gzip" in accept_encoding:
+            compressed = gzip.compress(content_bytes)
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(compressed)))
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(compressed)
+        else:
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(content_bytes)))
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(content_bytes)
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(parsed.query)
         if parsed.path in ("/", "/index.html"):
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.end_headers()
-            self.wfile.write(HTML_PAGE.encode("utf-8"))
+            self._send_compressed_response(HTML_PAGE.encode("utf-8"), "text/html; charset=utf-8")
         elif parsed.path == "/api/slots":
             try:
                 week_offset = int(qs.get("week", ["0"])[0])
@@ -1721,11 +1757,27 @@ class SimpleAggregatorHandler(http.server.BaseHTTPRequestHandler):
                 week_offset = 0
             force = "force" in qs
             data = get_cached_data(week_offset=week_offset, force=force)
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.end_headers()
-            self.wfile.write(json.dumps(data).encode("utf-8"))
+
+            # Optional query filters to make payload lightweight if requested by caller
+            club_filter = qs.get("club", [None])[0]
+            day_filter = qs.get("day", [None])[0]
+            if club_filter or day_filter:
+                filtered_days = []
+                total_filtered = 0
+                for d in data.get("days", []):
+                    if day_filter and day_filter.lower() not in d.get("day", "").lower():
+                        continue
+                    d_copy = dict(d)
+                    d_slots = [s for s in d.get("slots", []) if not club_filter or s.get("club_id") == club_filter]
+                    d_copy["slots"] = d_slots
+                    total_filtered += len(d_slots)
+                    filtered_days.append(d_copy)
+                data = dict(data)
+                data["days"] = filtered_days
+                data["total_slots"] = total_filtered
+
+            body = json.dumps(data).encode("utf-8")
+            self._send_compressed_response(body, "application/json; charset=utf-8", {"Access-Control-Allow-Origin": "*"})
         elif parsed.path == "/api/analytics/stats":
             token = self.headers.get("X-Admin-Token") or qs.get("token", [""])[0]
             if token != ADMIN_TOKEN:
@@ -1736,11 +1788,8 @@ class SimpleAggregatorHandler(http.server.BaseHTTPRequestHandler):
                 return
             period = qs.get("period", ["7"])[0]
             stats_data = get_analytics_stats(period)
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.end_headers()
-            self.wfile.write(json.dumps(stats_data).encode("utf-8"))
+            body = json.dumps(stats_data).encode("utf-8")
+            self._send_compressed_response(body, "application/json; charset=utf-8", {"Access-Control-Allow-Origin": "*"})
         else:
             self.send_response(404)
             self.end_headers()

@@ -14,8 +14,9 @@ case "${1:-up}" in
         ;;
     up)
         echo "🚀 Starting $PROJECT_NAME..."
+        docker network inspect proxy-net >/dev/null 2>&1 || docker network create proxy-net
         docker compose -f "$COMPOSE_FILE" up -d --build
-        echo "✅ Deployed at http://100.104.108.25:9092"
+        echo "✅ Deployed at http://campiliberi.duckdns.org (internal: http://100.104.108.25:9092)"
         ;;
     down)
         echo "🛑 Stopping $PROJECT_NAME..."
