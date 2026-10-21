@@ -9,6 +9,7 @@ import concurrent.futures
 import http.server
 import json
 import logging
+import os
 import re
 import socketserver
 import threading
@@ -376,6 +377,136 @@ def get_cached_data(week_offset=0, force=False):
                     CLUB_CACHE[key]["status"] = "stale"
     
     return scrape_all_clubs(week_offset, force=force)
+
+ANALYTICS_FILE = os.path.join(os.path.dirname(__file__), "analytics.json")
+ANALYTICS_LOCK = threading.RLock()
+ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "xprimo-admin-secret-2026")
+
+def load_analytics():
+    with ANALYTICS_LOCK:
+        if not os.path.exists(ANALYTICS_FILE):
+            return {"version": 1, "visitors": {}, "sessions": [], "daily_stats": {}}
+        try:
+            with open(ANALYTICS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if not isinstance(data, dict):
+                    raise ValueError("Formato JSON non valido")
+                data.setdefault("version", 1)
+                data.setdefault("visitors", {})
+                data.setdefault("sessions", [])
+                data.setdefault("daily_stats", {})
+                return data
+        except Exception as e:
+            logging.error(f"Errore lettura {ANALYTICS_FILE}: {e}")
+            return {"version": 1, "visitors": {}, "sessions": [], "daily_stats": {}}
+
+def save_analytics(data):
+    with ANALYTICS_LOCK:
+        try:
+            tmp_file = ANALYTICS_FILE + ".tmp"
+            with open(tmp_file, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+            os.replace(tmp_file, ANALYTICS_FILE)
+        except Exception as e:
+            logging.error(f"Errore scrittura {ANALYTICS_FILE}: {e}")
+
+def track_visit(visitor_id, session_id):
+    if not visitor_id or not session_id or not isinstance(visitor_id, str) or not isinstance(session_id, str):
+        return False
+    if len(visitor_id) > 128 or len(session_id) > 128:
+        return False
+
+    with ANALYTICS_LOCK:
+        data = load_analytics()
+        now = datetime.now(tz=ROME_TZ)
+        now_iso = now.isoformat()
+        today_str = now.strftime("%Y-%m-%d")
+
+        visitors = data["visitors"]
+        if visitor_id not in visitors:
+            visitors[visitor_id] = {"first_seen": now_iso, "last_seen": now_iso}
+        else:
+            visitors[visitor_id]["last_seen"] = now_iso
+
+        sessions = data["sessions"]
+        session_entry = next((s for s in sessions if s.get("session_id") == session_id), None)
+
+        if session_entry:
+            session_entry["last_seen"] = now_iso
+        else:
+            sessions.append({
+                "session_id": session_id,
+                "visitor_id": visitor_id,
+                "started_at": now_iso,
+                "last_seen": now_iso
+            })
+            daily = data["daily_stats"].setdefault(today_str, {"visits": 0, "unique_visitors": []})
+            daily["visits"] += 1
+            if visitor_id not in daily["unique_visitors"]:
+                daily["unique_visitors"].append(visitor_id)
+
+        save_analytics(data)
+        return True
+
+def get_analytics_stats(period_str="7"):
+    with ANALYTICS_LOCK:
+        data = load_analytics()
+        now = datetime.now(tz=ROME_TZ)
+        daily_stats = data.get("daily_stats", {})
+
+        all_unique_set = set()
+        all_visits = 0
+        for date_key, d in daily_stats.items():
+            all_visits += d.get("visits", 0)
+            all_unique_set.update(d.get("unique_visitors", []))
+
+        def stats_for_days(days_count):
+            cutoff_date = (now - timedelta(days=days_count - 1)).date()
+            range_visits = 0
+            range_unique = set()
+            for date_key, d in daily_stats.items():
+                try:
+                    dt = datetime.strptime(date_key, "%Y-%m-%d").date()
+                    if dt >= cutoff_date:
+                        range_visits += d.get("visits", 0)
+                        range_unique.update(d.get("unique_visitors", []))
+                except ValueError:
+                    continue
+            return {"visits": range_visits, "unique_visitors": len(range_unique)}
+
+        stats_7d = stats_for_days(7)
+        stats_30d = stats_for_days(30)
+        stats_all = {"visits": all_visits, "unique_visitors": len(all_unique_set)}
+
+        sorted_dates = sorted(daily_stats.keys())
+        if period_str == "7":
+            cutoff = (now - timedelta(days=6)).date()
+            sorted_dates = [k for k in sorted_dates if datetime.strptime(k, "%Y-%m-%d").date() >= cutoff]
+        elif period_str == "30":
+            cutoff = (now - timedelta(days=29)).date()
+            sorted_dates = [k for k in sorted_dates if datetime.strptime(k, "%Y-%m-%d").date() >= cutoff]
+
+        daily_series = []
+        for d_str in sorted_dates:
+            entry = daily_stats[d_str]
+            daily_series.append({
+                "date": d_str,
+                "visits": entry.get("visits", 0),
+                "unique_visitors": len(entry.get("unique_visitors", []))
+            })
+
+        selected_summary = stats_7d if period_str == "7" else (stats_30d if period_str == "30" else stats_all)
+
+        return {
+            "period": period_str,
+            "total_unique_visitors": selected_summary["unique_visitors"],
+            "total_visits": selected_summary["visits"],
+            "stats_7d": stats_7d,
+            "stats_30d": stats_30d,
+            "stats_all": stats_all,
+            "daily": daily_series,
+            "updated_at": now.strftime("%Y-%m-%d %H:%M:%S")
+        }
 
 def background_refresh_loop():
     """
@@ -758,6 +889,151 @@ HTML_PAGE = """<!DOCTYPE html>
             grid-column: 1 / -1;
         }
 
+        /* Hidden Analytics Modal Dashboard */
+        .analytics-modal {
+            display: none;
+            position: fixed;
+            top: 0; left: 0; right: 0; bottom: 0;
+            background: rgba(15, 23, 42, 0.96);
+            backdrop-filter: blur(8px);
+            z-index: 1000;
+            overflow-y: auto;
+            padding: 1rem;
+        }
+        .analytics-container {
+            max-width: 850px;
+            margin: 1rem auto;
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 1.25rem;
+            color: var(--text-main);
+        }
+        .analytics-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            border-bottom: 1px solid var(--border);
+            padding-bottom: 0.85rem;
+            margin-bottom: 1rem;
+        }
+        .analytics-title {
+            font-size: 1.15rem;
+            font-weight: 700;
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+        }
+        .analytics-close {
+            background: var(--surface-card);
+            border: 1px solid var(--border);
+            color: var(--text-muted);
+            padding: 0.35rem 0.75rem;
+            border-radius: 8px;
+            cursor: pointer;
+            font-weight: 600;
+            transition: all 0.15s;
+        }
+        .analytics-close:hover {
+            color: #fff;
+            border-color: #64748b;
+        }
+        .analytics-cards {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 0.85rem;
+            margin-bottom: 1.2rem;
+        }
+        .analytics-card {
+            background: var(--surface-card);
+            border: 1px solid var(--border-card);
+            border-radius: 10px;
+            padding: 0.9rem;
+            display: flex;
+            flex-direction: column;
+            gap: 0.3rem;
+        }
+        .analytics-card-label {
+            font-size: 0.75rem;
+            color: var(--text-muted);
+            text-transform: uppercase;
+            letter-spacing: 0.03em;
+        }
+        .analytics-card-val {
+            font-size: 1.75rem;
+            font-weight: 700;
+            color: #fff;
+        }
+        .analytics-card-sub {
+            font-size: 0.72rem;
+            color: var(--accent);
+        }
+        .analytics-chart-container {
+            background: var(--surface-card);
+            border: 1px solid var(--border-card);
+            border-radius: 10px;
+            padding: 1rem;
+        }
+        .analytics-chart-title {
+            font-size: 0.88rem;
+            font-weight: 600;
+            margin-bottom: 0.85rem;
+            color: var(--text-muted);
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        .chart-bars {
+            display: flex;
+            align-items: flex-end;
+            gap: 0.4rem;
+            height: 150px;
+            padding-top: 0.8rem;
+            border-bottom: 1px solid var(--border);
+            overflow-x: auto;
+        }
+        .chart-col {
+            flex: 1;
+            min-width: 28px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            height: 100%;
+            justify-content: flex-end;
+        }
+        .chart-bar-group {
+            display: flex;
+            gap: 2px;
+            align-items: flex-end;
+            width: 100%;
+            height: 100%;
+            justify-content: center;
+        }
+        .chart-bar {
+            width: 45%;
+            border-radius: 3px 3px 0 0;
+            transition: height 0.3s ease;
+            min-height: 2px;
+        }
+        .chart-bar.visits { background: #38bdf8; }
+        .chart-bar.uniques { background: #10b981; }
+        .chart-label {
+            font-size: 0.65rem;
+            color: var(--text-dim);
+            margin-top: 0.35rem;
+            text-align: center;
+            white-space: nowrap;
+        }
+        .chart-legend {
+            display: flex;
+            gap: 0.8rem;
+            font-size: 0.75rem;
+            color: var(--text-muted);
+        }
+        .legend-dot {
+            width: 9px; height: 9px; border-radius: 2px; display: inline-block; margin-right: 0.25rem;
+        }
+
         /* ===== Mobile: stacked day sections instead of horizontal strip ===== */
         @media (max-width: 768px) {
             body {
@@ -794,36 +1070,49 @@ HTML_PAGE = """<!DOCTYPE html>
                 font-size: 0.82rem;
             }
 
-            /* Stacked days, no horizontal scrolling.
-               Day-of-week chips stay as a compact selector strip. */
+            /* Day-of-week chips selector strip on mobile */
             .days-header {
                 display: flex;
                 gap: 0.4rem;
                 margin-top: 0.55rem;
                 overflow-x: auto;
                 -webkit-overflow-scrolling: touch;
+                padding-bottom: 2px;
             }
             .day-head-cell {
                 flex: 0 0 auto;
                 gap: 0.45rem;
-                padding: 0.4rem 0.75rem;
-                border-radius: 16px;
+                padding: 0.45rem 0.75rem;
+                border-radius: 12px;
             }
             .day-head-cell.active {
                 background: #2563eb;
                 border-color: #3b82f6;
+                box-shadow: 0 2px 8px rgba(37, 99, 235, 0.4);
+            }
+            .day-head-cell.active .day-name {
+                color: #ffffff;
+            }
+            .day-head-cell.active .day-count {
+                background: rgba(255, 255, 255, 0.25);
+                color: #ffffff;
             }
             .days-grid {
                 grid-template-columns: 1fr;
                 gap: 0.8rem;
                 overflow-x: visible;
             }
+            /* Show ONLY active day column on mobile */
             .day-col {
+                display: none;
                 min-height: auto;
                 scroll-margin-top: calc(var(--hdr-h, 0px) + 6px);
             }
+            .day-col.active {
+                display: block;
+            }
             .day-col-head {
-                display: flex;
+                display: none;
             }
 
             /* Touch-friendly slot cards */
@@ -838,7 +1127,9 @@ HTML_PAGE = """<!DOCTYPE html>
                 font-size: 0.82rem;
             }
             .empty-day {
-                padding: 1.5rem 0.5rem;
+                padding: 2.5rem 0.5rem;
+                font-size: 0.88rem;
+                color: var(--text-muted);
             }
         }
     </style>
@@ -848,7 +1139,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <!-- Single Header Component: week selection, circolo filters, day-of-week row -->
 <div class="app-header">
     <div class="topbar">
-        <div class="brand">🎾 Campi Liberi</div>
+        <div class="brand"><span id="racket-icon" style="cursor:pointer; user-select:none;" onclick="openAnalyticsDashboard()" title="🎾 Campi Liberi">🎾</span> Campi Liberi</div>
 
         <div class="week-nav">
             <button class="nav-btn week-btn" onclick="changeWeek(-1)" title="Settimana precedente">
@@ -887,6 +1178,59 @@ HTML_PAGE = """<!DOCTYPE html>
     <div class="loading-box">Caricamento disponibilità dai circoli...</div>
 </div>
 
+<!-- Hidden Analytics Dashboard Modal -->
+<div class="analytics-modal" id="analytics-modal">
+    <div class="analytics-container">
+        <div class="analytics-header">
+            <div class="analytics-title">📊 Analytics & Statistiche</div>
+            <button class="analytics-close" onclick="closeAnalyticsDashboard()">✕ Chiudi</button>
+        </div>
+
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:1.2rem; flex-wrap:wrap; gap:0.5rem;">
+            <div style="display:flex; gap:0.4rem;">
+                <button class="filter-pill analytics-period-pill active" data-period="7" onclick="setAnalyticsPeriod('7')">Ultimi 7 gg</button>
+                <button class="filter-pill analytics-period-pill" data-period="30" onclick="setAnalyticsPeriod('30')">Ultimi 30 gg</button>
+                <button class="filter-pill analytics-period-pill" data-period="all" onclick="setAnalyticsPeriod('all')">Tutto</button>
+            </div>
+            <div style="font-size:0.75rem; color:var(--text-dim);">
+                Aggiornato: <span id="stat-updated">-</span>
+            </div>
+        </div>
+
+        <div class="analytics-cards">
+            <div class="analytics-card">
+                <span class="analytics-card-label">Visitatori Unici</span>
+                <span class="analytics-card-val" id="stat-unique">0</span>
+                <span class="analytics-card-sub">Nel periodo selezionato</span>
+            </div>
+            <div class="analytics-card">
+                <span class="analytics-card-label">Visite Totali</span>
+                <span class="analytics-card-val" id="stat-visits">0</span>
+                <span class="analytics-card-sub">Nel periodo selezionato</span>
+            </div>
+            <div class="analytics-card">
+                <span class="analytics-card-label">Riepilogo Periodi</span>
+                <div style="font-size:0.78rem; color:var(--text-muted); display:flex; flex-direction:column; gap:0.2rem; margin-top:0.2rem;">
+                    <div>7 giorni: <strong id="stat-7d" style="color:#fff;">-</strong></div>
+                    <div>30 giorni: <strong id="stat-30d" style="color:#fff;">-</strong></div>
+                    <div>Sempre: <strong id="stat-all" style="color:#fff;">-</strong></div>
+                </div>
+            </div>
+        </div>
+
+        <div class="analytics-chart-container">
+            <div class="analytics-chart-title">
+                <span>Andamento Giornaliero</span>
+                <div class="chart-legend">
+                    <span><span class="legend-dot" style="background:#38bdf8;"></span>Visite</span>
+                    <span><span class="legend-dot" style="background:#10b981;"></span>Unici</span>
+                </div>
+            </div>
+            <div class="chart-bars" id="chart-bars-container"></div>
+        </div>
+    </div>
+</div>
+
 <script>
 let state = {
     weekOffset: 0,
@@ -894,6 +1238,7 @@ let state = {
     selectedClub: 'all',
     timeFilter: 'all',
     currentEpoch: 0,
+    selectedDayIndex: undefined,
     prefetchCache: {}, // {weekOffset: data}
     prefetchInFlight: new Set()
 };
@@ -992,6 +1337,7 @@ function changeWeek(delta) {
     // If prefetched, instant switch; otherwise load normally
     const hasPrefetch = state.prefetchCache[newOffset];
     state.weekOffset = newOffset;
+    state.selectedDayIndex = undefined;
     loadData(false, hasPrefetch);
 }
 
@@ -1045,6 +1391,27 @@ function getFilteredSlots(daySlots, dayEpoch) {
     });
 }
 
+function initSelectedDay() {
+    if (!state.data || !state.data.days || !state.data.days.length) {
+        state.selectedDayIndex = 0;
+        return;
+    }
+    // Keep current selection if valid
+    if (state.selectedDayIndex !== undefined && state.selectedDayIndex >= 0 && state.selectedDayIndex < state.data.days.length) {
+        return;
+    }
+    // Otherwise select today's index if present
+    if (state.data.today_day) {
+        const todayIdx = state.data.days.findIndex(d => d.day === state.data.today_day);
+        if (todayIdx !== -1) {
+            state.selectedDayIndex = todayIdx;
+            return;
+        }
+    }
+    // Default to the first day of the week
+    state.selectedDayIndex = 0;
+}
+
 /* Single header component for the day-of-week row */
 function renderDayHeaders() {
     const cont = document.getElementById('days-header');
@@ -1053,15 +1420,20 @@ function renderDayHeaders() {
         return;
     }
 
+    initSelectedDay();
+
     let html = '';
     state.data.days.forEach((d, i) => {
         const slots = getFilteredSlots(d.slots, d.epoch);
         const isToday = state.data.today_day === d.day;
         const isPast = d.is_past ? ' past' : '';
+        const isActive = (i === state.selectedDayIndex) ? ' active' : '';
+        const countBadge = slots.length > 0 ? `<span class="day-count">${slots.length}</span>` : '';
 
         html += `
-        <div class="day-head-cell${isToday ? ' today' : ''}${isPast}" onclick="jumpToDay(${i})">
+        <div class="day-head-cell${isToday ? ' today' : ''}${isPast}${isActive}" id="day-chip-${i}" onclick="selectDay(${i})">
             <span class="day-name">${shortDayName(d.day)}</span>
+            ${countBadge}
         </div>`;
     });
 
@@ -1079,16 +1451,17 @@ function renderColumns() {
     let html = '';
     state.data.days.forEach((d, i) => {
         const slots = getFilteredSlots(d.slots, d.epoch);
+        const isActive = (i === state.selectedDayIndex) ? ' active' : '';
 
         html += `
-        <div class="day-col${state.data.today_day === d.day ? ' today' : ''}${d.is_past ? ' past' : ''}" id="day-col-${i}">
+        <div class="day-col${state.data.today_day === d.day ? ' today' : ''}${d.is_past ? ' past' : ''}${isActive}" id="day-col-${i}">
             <div class="day-col-head${state.data.today_day === d.day ? ' today' : ''}">
                 <span class="day-name">${shortDayName(d.day)}</span>
             </div>
             <div class="day-slots">`;
 
         if (!slots.length) {
-            html += `<div class="empty-day">Nessun campo libero</div>`;
+            html += `<div class="empty-day">Nessun campo libero per questo giorno</div>`;
         } else {
             for (const s of slots) {
                 html += `
@@ -1113,39 +1486,54 @@ function renderColumns() {
     });
 
     cont.innerHTML = html;
+    scrollChipIntoView(state.selectedDayIndex);
 }
 
-/* Tap a day chip: scroll that day into view (stacked on mobile, horizontal on desktop) */
-function jumpToDay(idx) {
-    const col = document.getElementById('day-col-' + idx);
-    if (!col) return;
-    if (window.innerWidth <= 768) {
-        col.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    } else {
+/* Select active day */
+function selectDay(idx) {
+    if (!state.data || !state.data.days || idx < 0 || idx >= state.data.days.length) return;
+    state.selectedDayIndex = idx;
+
+    // Update day header chips active state
+    const chips = document.querySelectorAll('#days-header .day-head-cell');
+    chips.forEach((chip, i) => {
+        chip.classList.toggle('active', i === idx);
+    });
+
+    // Update day columns active state
+    const cols = document.querySelectorAll('#columns-container .day-col');
+    cols.forEach((col, i) => {
+        col.classList.toggle('active', i === idx);
+    });
+
+    scrollChipIntoView(idx);
+
+    if (window.innerWidth > 768) {
         const board = document.getElementById('columns-container');
-        board.scrollTo({ left: col.offsetLeft - board.offsetLeft, behavior: 'smooth' });
+        const targetCol = document.getElementById('day-col-' + idx);
+        if (board && targetCol) {
+            board.scrollTo({ left: targetCol.offsetLeft - board.offsetLeft, behavior: 'smooth' });
+        }
     }
 }
 
-/* Scrollspy: highlight the chip of the day currently in view (mobile) */
-function updateActiveDay() {
-    if (window.innerWidth > 768 || !state.data || !state.data.days.length) return;
+function scrollChipIntoView(idx) {
     const head = document.getElementById('days-header');
     if (!head) return;
-    const hdrH = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--hdr-h')) || 0;
-    const cells = Array.from(head.children);
-    let active = -1;
-    document.querySelectorAll('.days-grid .day-col').forEach((col, i) => {
-        if (col.getBoundingClientRect().top - (hdrH + 60) <= 0) active = i;
-    });
-    cells.forEach((c, i) => c.classList.toggle('active', active !== -1 && i === active));
-    if (active !== -1) {
-        const chip = cells[active];
-        const visible = chip.offsetLeft >= head.scrollLeft && chip.offsetLeft + chip.offsetWidth <= head.scrollLeft + head.clientWidth;
-        if (!visible) head.scrollTo({ left: chip.offsetLeft - 12, behavior: 'smooth' });
+    const chip = document.getElementById(`day-chip-${idx}`);
+    if (chip) {
+        const chipLeft = chip.offsetLeft;
+        const chipRight = chipLeft + chip.offsetWidth;
+        const containerLeft = head.scrollLeft;
+        const containerRight = containerLeft + head.clientWidth;
+
+        if (chipLeft < containerLeft) {
+            head.scrollTo({ left: chipLeft - 12, behavior: 'smooth' });
+        } else if (chipRight > containerRight) {
+            head.scrollTo({ left: chipRight - head.clientWidth + 12, behavior: 'smooth' });
+        }
     }
 }
-window.addEventListener('scroll', updateActiveDay, { passive: true });
 
 /* Keep the sticky app-header height available to layered sticky elements */
 function setHeaderVar() {
@@ -1163,17 +1551,124 @@ function setupScrollSync() {
     }, { passive: true });
 }
 
+function getUUID() {
+    if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
+    return 'v-' + Math.random().toString(36).substring(2, 11) + '-' + Date.now().toString(36);
+}
+
+function initAnalyticsTracking() {
+    let vid = localStorage.getItem('xprimo_vid');
+    if (!vid) {
+        vid = getUUID();
+        localStorage.setItem('xprimo_vid', vid);
+    }
+
+    const lastActive = parseInt(localStorage.getItem('xprimo_last_active') || '0', 10);
+    const now = Date.now();
+    let sid = sessionStorage.getItem('xprimo_sid');
+
+    // 30-minute session inactivity rule
+    if (!sid || (now - lastActive > 30 * 60 * 1000)) {
+        sid = getUUID();
+        sessionStorage.setItem('xprimo_sid', sid);
+    }
+    localStorage.setItem('xprimo_last_active', now.toString());
+
+    if (!window.hasTrackedSession) {
+        window.hasTrackedSession = true;
+        fetch('/api/analytics/track', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ visitor_id: vid, session_id: sid })
+        }).catch(() => {});
+    }
+}
+
+let analyticsPeriod = '7';
+
+async function openAnalyticsDashboard() {
+    let token = localStorage.getItem('xprimo_admin_token');
+    if (!token) {
+        token = prompt("Inserisci il token di amministrazione per le analytics:");
+        if (!token) return;
+        localStorage.setItem('xprimo_admin_token', token);
+    }
+
+    try {
+        const resp = await fetch(`/api/analytics/stats?period=${analyticsPeriod}`, {
+            headers: { 'X-Admin-Token': token }
+        });
+        if (resp.status === 401 || resp.status === 403) {
+            alert("Token non autorizzato.");
+            localStorage.removeItem('xprimo_admin_token');
+            return;
+        }
+        const data = await resp.json();
+        renderAnalyticsDashboard(data);
+        document.getElementById('analytics-modal').style.display = 'block';
+    } catch (err) {
+        alert("Errore nel caricamento delle statistiche.");
+    }
+}
+
+function closeAnalyticsDashboard() {
+    document.getElementById('analytics-modal').style.display = 'none';
+}
+
+function setAnalyticsPeriod(p) {
+    analyticsPeriod = p;
+    openAnalyticsDashboard();
+}
+
+function renderAnalyticsDashboard(data) {
+    document.getElementById('stat-unique').innerText = data.total_unique_visitors;
+    document.getElementById('stat-visits').innerText = data.total_visits;
+    document.getElementById('stat-7d').innerText = `${data.stats_7d.visits} visite (${data.stats_7d.unique_visitors} unici)`;
+    document.getElementById('stat-30d').innerText = `${data.stats_30d.visits} visite (${data.stats_30d.unique_visitors} unici)`;
+    document.getElementById('stat-all').innerText = `${data.stats_all.visits} visite (${data.stats_all.unique_visitors} unici)`;
+    document.getElementById('stat-updated').innerText = data.updated_at;
+
+    document.querySelectorAll('.analytics-period-pill').forEach(btn => {
+        btn.classList.toggle('active', btn.getAttribute('data-period') === analyticsPeriod);
+    });
+
+    const container = document.getElementById('chart-bars-container');
+    if (!data.daily || !data.daily.length) {
+        container.innerHTML = '<div style="margin:auto; color:var(--text-dim); font-size:0.85rem;">Nessun dato per il periodo selezionato</div>';
+        return;
+    }
+
+    const maxVal = Math.max(...data.daily.map(d => Math.max(d.visits, d.unique_visitors)), 1);
+    let chartHtml = '';
+    data.daily.forEach(d => {
+        const vPct = Math.round((d.visits / maxVal) * 100);
+        const uPct = Math.round((d.unique_visitors / maxVal) * 100);
+        const shortDate = d.date.substring(5); // MM-DD
+        chartHtml += `
+        <div class="chart-col">
+            <div class="chart-bar-group" title="${d.date}: ${d.visits} visite, ${d.unique_visitors} unici">
+                <div class="chart-bar visits" style="height:${vPct}%;"></div>
+                <div class="chart-bar uniques" style="height:${uPct}%;"></div>
+            </div>
+            <span class="chart-label">${shortDate}</span>
+        </div>`;
+    });
+    container.innerHTML = chartHtml;
+}
+
 document.addEventListener('DOMContentLoaded', () => {
+    initAnalyticsTracking();
     setupScrollSync();
     setupSwipeNav();
     loadData(false);
 });
 
-/* Touch swipe to change week (mobile) */
+/* Touch swipe to change selected day or week (mobile) */
 function setupSwipeNav() {
     let startX = 0;
     let startY = 0;
     const grid = document.getElementById('columns-container');
+    if (!grid) return;
     
     grid.addEventListener('touchstart', (e) => {
         startX = e.touches[0].clientX;
@@ -1188,8 +1683,20 @@ function setupSwipeNav() {
         
         // Horizontal swipe > 50px, more horizontal than vertical
         if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.5) {
-            if (dx < 0) changeWeek(1);   // swipe left -> next week
-            else changeWeek(-1);         // swipe right -> prev week
+            if (window.innerWidth <= 768 && state.data && state.data.days) {
+                if (dx < 0 && state.selectedDayIndex < state.data.days.length - 1) {
+                    selectDay(state.selectedDayIndex + 1); // swipe left -> next day
+                } else if (dx > 0 && state.selectedDayIndex > 0) {
+                    selectDay(state.selectedDayIndex - 1); // swipe right -> prev day
+                } else if (dx < 0 && state.selectedDayIndex === state.data.days.length - 1) {
+                    changeWeek(1); // end of week -> next week
+                } else if (dx > 0 && state.selectedDayIndex === 0) {
+                    changeWeek(-1); // start of week -> prev week
+                }
+            } else {
+                if (dx < 0) changeWeek(1);
+                else changeWeek(-1);
+            }
         }
     }, { passive: true });
 }
@@ -1201,13 +1708,13 @@ function setupSwipeNav() {
 class SimpleAggregatorHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(parsed.query)
         if parsed.path in ("/", "/index.html"):
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
             self.wfile.write(HTML_PAGE.encode("utf-8"))
         elif parsed.path == "/api/slots":
-            qs = urllib.parse.parse_qs(parsed.query)
             try:
                 week_offset = int(qs.get("week", ["0"])[0])
             except ValueError:
@@ -1219,6 +1726,54 @@ class SimpleAggregatorHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             self.wfile.write(json.dumps(data).encode("utf-8"))
+        elif parsed.path == "/api/analytics/stats":
+            token = self.headers.get("X-Admin-Token") or qs.get("token", [""])[0]
+            if token != ADMIN_TOKEN:
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(json.dumps({"error": "Non autorizzato"}).encode("utf-8"))
+                return
+            period = qs.get("period", ["7"])[0]
+            stats_data = get_analytics_stats(period)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(json.dumps(stats_data).encode("utf-8"))
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/api/analytics/track":
+            content_length = int(self.headers.get("Content-Length", 0))
+            if content_length > 4096:
+                self.send_response(400)
+                self.end_headers()
+                return
+            body = self.rfile.read(content_length)
+            try:
+                payload = json.loads(body.decode("utf-8"))
+                visitor_id = payload.get("visitor_id")
+                session_id = payload.get("session_id")
+                success = track_visit(visitor_id, session_id)
+                if success:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"status": "ok"}).encode("utf-8"))
+                else:
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"error": "Payload non valido"}).encode("utf-8"))
+            except Exception as e:
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(json.dumps({"error": f"Errore parsing: {e}"}).encode("utf-8"))
         else:
             self.send_response(404)
             self.end_headers()

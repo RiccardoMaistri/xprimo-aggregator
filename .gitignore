@@ -3,3 +3,5 @@ __pycache__/
 .venv/
 venv/
 *.log
+analytics.json
+analytics.json.tmp
