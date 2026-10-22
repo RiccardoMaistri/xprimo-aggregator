@@ -3,12 +3,22 @@ services:
     build: .
     container_name: xprimo-aggregator
     restart: unless-stopped
-    network_mode: host
+    ports:
+      - "127.0.0.1:9092:8080"
     environment:
       - TZ=Europe/Rome
+    networks:
+      proxy:
+        aliases:
+          - xprimo-aggregator
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://localhost:8080/"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 10s
+
+networks:
+  proxy:
+    name: proxy-net
+    external: true
