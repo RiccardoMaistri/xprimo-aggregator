@@ -24,6 +24,8 @@ import requests
 from bs4 import BeautifulSoup
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+# We report scraping failures ourselves; urllib3's per-attempt lines are pure noise.
+logging.getLogger("urllib3").setLevel(logging.ERROR)
 
 ROME_TZ = zoneinfo.ZoneInfo("Europe/Rome")
 
@@ -67,6 +69,9 @@ HEADERS = {
 }
 # (connect_timeout, read_timeout) - fail-fast on unreachable host (4s) to avoid client freeze
 HTTP_TIMEOUT = (4, 10)
+# No automatic retries: a dead host must fail once, then the circuit breaker
+# below reopens it with exponential backoff instead of stalling every page load.
+HTTP_RETRIES = 0
 
 # Per-host rate limiter: avoid hammering target servers with burst requests
 HOST_MIN_DELAY = 0.3  # minimum seconds between consecutive requests to the same host
@@ -96,10 +101,15 @@ def _rate_limited_get(session, url, **kwargs):
         _host_last_request[host] = time.time()
         return response
 
-# Per-club cache with metadata for delta updates
-CLUB_CACHE = {}  # {(club_id, week_offset): {"slots": [...], "last_updated": ts, "etag": str, "status": "fresh|stale|fetching"}}
+# Per-club cache with metadata for delta updates and failure backoff.
+# entry fields: slots, last_updated, etag, status (fresh|stale|fetching|error),
+#               fetch_started, fail_count, retry_after, last_error
+CLUB_CACHE = {}
 CACHE_TTL = 900   # 15 minutes - fresh
 STALE_TTL = 1800  # 30 minutes - serve stale while background refresh
+FAILURE_BASE_DELAY = 60    # first retry after a failed scrape (seconds)
+FAILURE_MAX_DELAY = 900    # cap for exponential backoff (15 min)
+FETCH_STALE_AFTER = 90     # a "fetching" entry older than this is considered abandoned
 CACHE_LOCK = threading.RLock()
 WEEK_LAST_ACCESSED = {}  # {week_offset: timestamp}
 
@@ -110,29 +120,78 @@ def is_cache_fresh(club_id, week_offset):
     key = get_club_cache_key(club_id, week_offset)
     with CACHE_LOCK:
         entry = CLUB_CACHE.get(key)
-        if not entry or entry.get("status") == "stale":
+        if not entry or entry.get("status") in ("stale", "error"):
             return False
-        age = time.time() - entry["last_updated"]
+        age = time.time() - entry.get("last_updated", 0)
         return age < CACHE_TTL
 
 def is_cache_usable(club_id, week_offset):
-    """Cache is usable if fresh or within stale window."""
+    """Cache is usable if fresh or within stale window (serving never blocks on backoff)."""
     key = get_club_cache_key(club_id, week_offset)
     with CACHE_LOCK:
         entry = CLUB_CACHE.get(key)
         if not entry:
             return False
-        age = time.time() - entry["last_updated"]
+        age = time.time() - entry.get("last_updated", 0)
         return age < STALE_TTL and bool(entry.get("slots"))
 
-def mark_club_fetching(club_id, week_offset):
-    """Mark a club as being fetched to prevent duplicate requests."""
+def claim_club_fetch(club_id, week_offset, force=False):
+    """
+    Atomically claim the right to fetch a club.
+    Returns True only for the single caller that should hit the network.
+    Prevents duplicate scrapes when many clients reload at the same time,
+    and honours the failure backoff window (unless force=True).
+    """
     key = get_club_cache_key(club_id, week_offset)
+    now = time.time()
     with CACHE_LOCK:
-        if key in CLUB_CACHE:
-            CLUB_CACHE[key]["status"] = "fetching"
+        entry = CLUB_CACHE.get(key)
+        if entry:
+            if entry.get("status") == "fetching":
+                started = entry.get("fetch_started", 0) or 0
+                if now - started < FETCH_STALE_AFTER:
+                    return False
+            if not force and now < entry.get("retry_after", 0):
+                return False
         else:
-            CLUB_CACHE[key] = {"status": "fetching", "last_updated": 0, "slots": []}
+            entry = {"slots": [], "last_updated": 0, "etag": None}
+            CLUB_CACHE[key] = entry
+        entry["status"] = "fetching"
+        entry["fetch_started"] = now
+        return True
+
+def wait_for_pending_fetches(club_ids, week_offset, timeout=6.0):
+    """Wait (bounded) for fetches already in flight, so a cold first load can still show data."""
+    pending = set(club_ids)
+    deadline = time.time() + timeout
+    while pending and time.time() < deadline:
+        with CACHE_LOCK:
+            still = set()
+            for cid in pending:
+                entry = CLUB_CACHE.get(get_club_cache_key(cid, week_offset))
+                if entry and entry.get("status") == "fetching" and time.time() - (entry.get("fetch_started", 0) or 0) < FETCH_STALE_AFTER:
+                    still.add(cid)
+        pending = still
+        if pending:
+            time.sleep(0.05)
+    return pending
+
+def mark_club_failed(club_id, week_offset, error):
+    """Record a failed scrape and open the circuit for an exponentially growing delay."""
+    key = get_club_cache_key(club_id, week_offset)
+    now = time.time()
+    with CACHE_LOCK:
+        entry = CLUB_CACHE.get(key)
+        if entry is None:
+            entry = {"slots": [], "last_updated": 0, "etag": None}
+            CLUB_CACHE[key] = entry
+        fail_count = entry.get("fail_count", 0) + 1
+        delay = min(FAILURE_MAX_DELAY, FAILURE_BASE_DELAY * (2 ** min(fail_count - 1, 4)))
+        entry["fail_count"] = fail_count
+        entry["retry_after"] = now + delay
+        entry["last_error"] = str(error)[:200]
+        entry["status"] = "stale" if entry.get("slots") else "error"
+    return delay, fail_count
 
 def store_club_data(club_id, week_offset, slots, etag=None):
     key = get_club_cache_key(club_id, week_offset)
@@ -141,7 +200,11 @@ def store_club_data(club_id, week_offset, slots, etag=None):
             "slots": slots,
             "last_updated": time.time(),
             "etag": etag,
-            "status": "fresh"
+            "status": "fresh",
+            "fetch_started": 0,
+            "fail_count": 0,
+            "retry_after": 0,
+            "last_error": None,
         }
 
 def get_cached_club_slots(club_id, week_offset):
@@ -151,6 +214,24 @@ def get_cached_club_slots(club_id, week_offset):
         if entry and entry.get("slots"):
             return entry["slots"]
         return None
+
+def get_cache_health(week_offset=0, now=None):
+    """Lightweight per-club status for the API payload / UI diagnostics."""
+    now = time.time() if now is None else now
+    out = []
+    with CACHE_LOCK:
+        for club in CLUBS:
+            entry = CLUB_CACHE.get(get_club_cache_key(club["id"], week_offset))
+            if not entry:
+                out.append({"id": club["id"], "status": "missing", "retry_in": 0, "error": None})
+                continue
+            out.append({
+                "id": club["id"],
+                "status": entry.get("status", "missing"),
+                "retry_in": max(0, int(entry.get("retry_after", 0) - now)),
+                "error": entry.get("last_error"),
+            })
+    return out
 
 def clean_court_name(raw_name):
     """
@@ -191,7 +272,7 @@ def scrape_club(club, week_offset):
     all_slots = []
     try:
         session = requests.Session()
-        adapter = requests.adapters.HTTPAdapter(pool_connections=8, pool_maxsize=8, max_retries=1)
+        adapter = requests.adapters.HTTPAdapter(pool_connections=8, pool_maxsize=8, max_retries=HTTP_RETRIES)
         session.mount("https://", adapter)
         session.mount("http://", adapter)
         session.headers.update(HEADERS)
@@ -285,8 +366,13 @@ def scrape_club(club, week_offset):
     
     return all_slots, None  # etag not available from these sites
 
-def scrape_all_clubs(week_offset=0, force=False):
-    """Scrape all clubs, using cache where fresh. Returns combined result."""
+def scrape_all_clubs(week_offset=0, force=False, allow_blocking=True):
+    """
+    Scrape all clubs, using cache where fresh. Returns combined result.
+
+    allow_blocking=False is used for client prefetches: the request thread never
+    hits the network, it only returns what is cached and refreshes in background.
+    """
     monday_epoch, target_monday, today_label = get_week_monday_epoch(week_offset)
     sunday_midnight = target_monday + timedelta(days=6)
     week_label = f"{target_monday.strftime('%d %b')} – {sunday_midnight.strftime('%d %b %Y')}"
@@ -296,6 +382,7 @@ def scrape_all_clubs(week_offset=0, force=False):
     
     all_slots = []
     stale_clubs = []
+    partial = False
     
     # First pass: collect fresh cached data, identify stale clubs
     for club in CLUBS:
@@ -306,46 +393,62 @@ def scrape_all_clubs(week_offset=0, force=False):
                 continue
         stale_clubs.append(club)
     
-    # Second pass: for stale clubs, if not forcing and cache is usable,
-    # serve stale data immediately and refresh in background
-    clubs_to_fetch_sync = []
+    # Second pass: for stale clubs with a usable cache, serve stale data
+    # immediately and refresh in background (single fetch, thanks to claim_club_fetch)
+    clubs_to_fetch = []
     for club in stale_clubs:
         if not force and is_cache_usable(club["id"], week_offset):
             cached = get_cached_club_slots(club["id"], week_offset)
             if cached is not None:
                 all_slots.extend(cached)
-                # Kick off background refresh if not already fetching
-                key = get_club_cache_key(club["id"], week_offset)
-                with CACHE_LOCK:
-                    entry = CLUB_CACHE.get(key)
-                    if not entry or entry.get("status") != "fetching":
-                        if key in CLUB_CACHE:
-                            CLUB_CACHE[key]["status"] = "fetching"
-                        else:
-                            CLUB_CACHE[key] = {"status": "fetching", "last_updated": 0, "slots": []}
-                        threading.Thread(target=refresh_club_async, args=(club["id"], week_offset), daemon=True).start()
+                if claim_club_fetch(club["id"], week_offset):
+                    threading.Thread(target=refresh_club_async, args=(club["id"], week_offset), daemon=True).start()
                 continue
-        clubs_to_fetch_sync.append(club)
+        clubs_to_fetch.append(club)
     
-    # Synchronously fetch missing clubs in parallel
-    if clubs_to_fetch_sync:
-        def fetch_sync_club(club_item):
-            try:
-                mark_club_fetching(club_item["id"], week_offset)
-                slots, etag = scrape_club(club_item, week_offset)
-                store_club_data(club_item["id"], week_offset, slots, etag)
-                return slots
-            except Exception as e:
-                if is_cache_usable(club_item["id"], week_offset):
-                    cached = get_cached_club_slots(club_item["id"], week_offset) or []
-                    logging.warning(f"⚠️ Scraping {club_item['name']} fallito, uso cache ({len(cached)} slot): {e}")
-                    return cached
-                logging.error(f"❌ Scraping {club_item['name']} fallito (nessuna cache): {e}")
-                return []
+    # Third pass: clubs without usable data
+    def fetch_sync_club(club_item):
+        try:
+            slots, etag = scrape_club(club_item, week_offset)
+            store_club_data(club_item["id"], week_offset, slots, etag)
+            return slots
+        except Exception as e:
+            delay, attempts = mark_club_failed(club_item["id"], week_offset, e)
+            cached = get_cached_club_slots(club_item["id"], week_offset) or []
+            # Log the first couple of failures loudly, then go quiet until backoff expires
+            log_fn = logging.warning if attempts <= 2 else logging.info
+            reason = f"{type(e).__name__}: {str(e).splitlines()[0][:140]}"
+            log_fn(f"⚠️ {club_item['name']}: scrape failed ({reason}) — retry in {delay}s (fail #{attempts}), serving {len(cached)} cached slots")
+            return cached
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(clubs_to_fetch_sync), 4)) as ex:
-            for club_slots in ex.map(fetch_sync_club, clubs_to_fetch_sync):
-                all_slots.extend(club_slots)
+    if clubs_to_fetch:
+        if allow_blocking:
+            claimed = [c for c in clubs_to_fetch if claim_club_fetch(c["id"], week_offset, force=force)]
+            if claimed:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(claimed), 4)) as ex:
+                    for club_slots in ex.map(fetch_sync_club, claimed):
+                        all_slots.extend(club_slots)
+            # Clubs already being fetched elsewhere (or in backoff): give an
+            # in-flight fetch a short chance to finish, then serve cached data if any
+            skipped = [c for c in clubs_to_fetch if c not in claimed]
+            if skipped:
+                wait_for_pending_fetches([c["id"] for c in skipped], week_offset, timeout=6.0)
+            for club in skipped:
+                if is_cache_usable(club["id"], week_offset):
+                    cached = get_cached_club_slots(club["id"], week_offset)
+                    if cached is not None:
+                        all_slots.extend(cached)
+        else:
+            # Prefetch path: never block a page load on cold clubs
+            for club in clubs_to_fetch:
+                if is_cache_usable(club["id"], week_offset):
+                    cached = get_cached_club_slots(club["id"], week_offset)
+                    if cached is not None:
+                        all_slots.extend(cached)
+                else:
+                    partial = True
+                if claim_club_fetch(club["id"], week_offset, force=force):
+                    threading.Thread(target=refresh_club_async, args=(club["id"], week_offset), daemon=True).start()
     
     # Organize by day
     days_map = collections.OrderedDict()
@@ -374,14 +477,26 @@ def scrape_all_clubs(week_offset=0, force=False):
 
     now_ts = time.time()
     with CACHE_LOCK:
-        ages = [
-            now_ts - CLUB_CACHE[get_club_cache_key(c["id"], week_offset)]["last_updated"]
-            for c in CLUBS
-            if get_club_cache_key(c["id"], week_offset) in CLUB_CACHE
-            and "last_updated" in CLUB_CACHE[get_club_cache_key(c["id"], week_offset)]
-        ]
-    max_age = max(ages) if ages else 0
-    expires_in = max(0, int(CACHE_TTL - max_age))
+        ages = []
+        retry_waits = []
+        for c in CLUBS:
+            entry = CLUB_CACHE.get(get_club_cache_key(c["id"], week_offset))
+            if not entry:
+                continue
+            if entry.get("last_updated"):
+                ages.append(now_ts - entry["last_updated"])
+            if entry.get("retry_after", 0) > now_ts:
+                retry_waits.append(entry["retry_after"] - now_ts)
+    if ages:
+        expires_in = max(0, int(CACHE_TTL - max(ages)))
+    else:
+        # Nothing successfully fetched yet: avoid a 5s client polling loop
+        expires_in = int(min(retry_waits)) if retry_waits else 60
+    if retry_waits:
+        # Wake the UI when the circuit breaker reopens, not later
+        expires_in = min(expires_in, int(min(retry_waits)))
+
+    health = get_cache_health(week_offset, now_ts)
 
     return {
         "week_offset": week_offset,
@@ -396,12 +511,16 @@ def scrape_all_clubs(week_offset=0, force=False):
         "expires_in": expires_in,
         "_meta": {
             "stale_clubs": [c["id"] for c in stale_clubs],
-            "cache_hits": len(CLUBS) - len(stale_clubs)
+            "cache_hits": len(CLUBS) - len(stale_clubs),
+            "failed_clubs": [h["id"] for h in health if h["status"] == "error" or h["retry_in"] > 0],
+            "refreshing": [h["id"] for h in health if h["status"] == "fetching"],
+            "partial": partial,
+            "health": health,
         }
     }
 
 def refresh_club_async(club_id, week_offset):
-    """Background refresh for a single club. Called without blocking."""
+    """Background refresh for a single club. Caller has already claimed the fetch."""
     club = next((c for c in CLUBS if c["id"] == club_id), None)
     if not club:
         return
@@ -410,13 +529,11 @@ def refresh_club_async(club_id, week_offset):
         store_club_data(club_id, week_offset, slots, etag)
         logging.info(f"✅ [Auto-Refresh] Aggiornato {club['name']} (week {week_offset}) con {len(slots)} slot")
     except Exception as e:
-        logging.warning(f"⚠️ [Auto-Refresh] Fallito per {club['name']} (week {week_offset}): {e}")
-        with CACHE_LOCK:
-            key = get_club_cache_key(club_id, week_offset)
-            if key in CLUB_CACHE and CLUB_CACHE[key].get("status") == "fetching":
-                CLUB_CACHE[key]["status"] = "stale"
+        delay, attempts = mark_club_failed(club_id, week_offset, e)
+        log_fn = logging.warning if attempts <= 2 else logging.info
+        log_fn(f"⚠️ [Auto-Refresh] {club['name']} (week {week_offset}) failed: {type(e).__name__} — retry in {delay}s (fail #{attempts})")
 
-def get_cached_data(week_offset=0, force=False):
+def get_cached_data(week_offset=0, force=False, allow_blocking=True):
     """Get data for a week, using cache. If force=True, re-scrape."""
     if force:
         with CACHE_LOCK:
@@ -424,8 +541,9 @@ def get_cached_data(week_offset=0, force=False):
                 key = get_club_cache_key(club["id"], week_offset)
                 if key in CLUB_CACHE:
                     CLUB_CACHE[key]["status"] = "stale"
-    
-    return scrape_all_clubs(week_offset, force=force)
+                    CLUB_CACHE[key]["retry_after"] = 0  # user explicitly asked to retry
+
+    return scrape_all_clubs(week_offset, force=force, allow_blocking=allow_blocking)
 
 ANALYTICS_FILE = os.path.join(os.path.dirname(__file__), "analytics.json")
 ANALYTICS_LOCK = threading.RLock()
@@ -579,21 +697,13 @@ def background_refresh_loop():
                     with CACHE_LOCK:
                         entry = CLUB_CACHE.get(key)
                         is_expired = (
-                            not entry 
+                            not entry
                             or (now_ts - entry.get("last_updated", 0) >= CACHE_TTL)
                             or entry.get("status") == "stale"
                         )
-                        is_fetching = entry and entry.get("status") == "fetching"
-                        if is_expired and not is_fetching:
-                            if key in CLUB_CACHE:
-                                CLUB_CACHE[key]["status"] = "fetching"
-                            else:
-                                CLUB_CACHE[key] = {"status": "fetching", "last_updated": 0, "slots": []}
-                            should_refresh = True
-                        else:
-                            should_refresh = False
-                    
-                    if should_refresh:
+                    # claim_club_fetch() skips clubs already fetching or in backoff,
+                    # so a down host is retried with exponential backoff, not every 10s.
+                    if is_expired and claim_club_fetch(club["id"], week_offset):
                         logging.info(f"🔄 [Backend Auto-Refresh] TTL scaduto per {club['name']} (week {week_offset}). Aggiornamento in background...")
                         threading.Thread(
                             target=refresh_club_async, 
@@ -1371,9 +1481,13 @@ async function prefetchWeek(weekOffset) {
     
     state.prefetchInFlight.add(weekOffset);
     try {
-        const resp = await fetch(`/api/slots?week=${weekOffset}`, { priority: 'low' });
+        const resp = await fetch(`/api/slots?week=${weekOffset}&prefetch=1`, { priority: 'low' });
         const json = await resp.json();
-        state.prefetchCache[weekOffset] = json;
+        // A cold prefetch is partial (empty) - do not cache it, so that switching
+        // to that week triggers a real load instead of showing an empty grid.
+        if (!json._meta || !json._meta.partial) {
+            state.prefetchCache[weekOffset] = json;
+        }
     } catch (e) {
         // Silent fail for prefetch
     } finally {
@@ -1811,7 +1925,8 @@ class SimpleAggregatorHandler(http.server.BaseHTTPRequestHandler):
             except ValueError:
                 week_offset = 0
             force = "force" in qs
-            data = get_cached_data(week_offset=week_offset, force=force)
+            prefetch = "prefetch" in qs
+            data = get_cached_data(week_offset=week_offset, force=force, allow_blocking=not prefetch)
 
             # Optional query filters to make payload lightweight if requested by caller
             club_filter = qs.get("club", [None])[0]
