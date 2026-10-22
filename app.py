@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import socketserver
+import sys
 import threading
 import time
 import urllib.parse
@@ -64,6 +65,8 @@ CLUBS = [
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 }
+# (connect_timeout, read_timeout) - fail-fast on unreachable host (4s) to avoid client freeze
+HTTP_TIMEOUT = (4, 10)
 
 # Per-club cache with metadata for delta updates
 CLUB_CACHE = {}  # {(club_id, week_offset): {"slots": [...], "last_updated": ts, "etag": str, "status": "fresh|stale|fetching"}}
@@ -160,13 +163,13 @@ def scrape_club(club, week_offset):
     all_slots = []
     try:
         session = requests.Session()
-        adapter = requests.adapters.HTTPAdapter(pool_connections=8, pool_maxsize=8, max_retries=2)
+        adapter = requests.adapters.HTTPAdapter(pool_connections=8, pool_maxsize=8, max_retries=1)
         session.mount("https://", adapter)
         session.mount("http://", adapter)
         session.headers.update(HEADERS)
 
         index_url = club["base_url"] + "?_a=primopob.prenota_index"
-        session.get(index_url, timeout=10)
+        session.get(index_url, timeout=HTTP_TIMEOUT)
 
         for group_name in club["groups"]:
             group_url = (
@@ -175,7 +178,7 @@ def scrape_club(club, week_offset):
                 + "&filter_raggruppo=" + urllib.parse.quote_plus(group_name)
                 + f"&filter_epoch={monday_epoch}"
             )
-            resp = session.get(group_url, headers={"Referer": index_url}, timeout=10)
+            resp = session.get(group_url, headers={"Referer": index_url}, timeout=HTTP_TIMEOUT)
             soup = BeautifulSoup(resp.text, "html.parser")
 
             # Discover courts and active selected court from navigation links
@@ -241,7 +244,7 @@ def scrape_club(club, week_offset):
             # Concurrently fetch remaining courts with the shared Keep-Alive session
             def fetch_court(item):
                 cname, cid, clean_name, court_badge, court_url = item
-                rc = session.get(court_url, headers={"Referer": index_url}, timeout=10)
+                rc = session.get(court_url, headers={"Referer": index_url}, timeout=HTTP_TIMEOUT)
                 sc = BeautifulSoup(rc.text, "html.parser")
                 return parse_slots_from_soup(sc, cname, cid, clean_name, court_badge, court_url)
 
@@ -1731,24 +1734,28 @@ class SimpleAggregatorHandler(http.server.BaseHTTPRequestHandler):
     def _send_compressed_response(self, content_bytes, content_type="text/html; charset=utf-8", extra_headers=None):
         extra_headers = extra_headers or {}
         accept_encoding = self.headers.get("Accept-Encoding", "")
-        if "gzip" in accept_encoding:
-            compressed = gzip.compress(content_bytes)
-            self.send_response(200)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Encoding", "gzip")
-            self.send_header("Content-Length", str(len(compressed)))
-            for k, v in extra_headers.items():
-                self.send_header(k, v)
-            self.end_headers()
-            self.wfile.write(compressed)
-        else:
-            self.send_response(200)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(content_bytes)))
-            for k, v in extra_headers.items():
-                self.send_header(k, v)
-            self.end_headers()
-            self.wfile.write(content_bytes)
+        try:
+            if "gzip" in accept_encoding:
+                compressed = gzip.compress(content_bytes)
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(compressed)))
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(compressed)
+            else:
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(content_bytes)))
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(content_bytes)
+        except (BrokenPipeError, ConnectionResetError):
+            # Client closed connection prematurely; ignore gracefully
+            pass
 
     def do_HEAD(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -1852,6 +1859,12 @@ class SimpleAggregatorHandler(http.server.BaseHTTPRequestHandler):
 class ThreadedTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = True
     daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        _, err, _ = sys.exc_info()
+        if isinstance(err, (BrokenPipeError, ConnectionResetError)):
+            return
+        super().handle_error(request, client_address)
 
 def run_server(port=8080):
     # Launch backend auto-refresh daemon loop
