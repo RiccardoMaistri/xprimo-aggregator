@@ -68,6 +68,34 @@ HEADERS = {
 # (connect_timeout, read_timeout) - fail-fast on unreachable host (4s) to avoid client freeze
 HTTP_TIMEOUT = (4, 10)
 
+# Per-host rate limiter: avoid hammering target servers with burst requests
+HOST_MIN_DELAY = 0.3  # minimum seconds between consecutive requests to the same host
+_host_rate_locks = {}   # {hostname: threading.Lock()}
+_host_last_request = {} # {hostname: float timestamp}
+_host_rate_meta_lock = threading.Lock()  # protects the above dicts
+
+def _rate_limited_get(session, url, **kwargs):
+    """Perform a GET with per-host rate limiting to avoid triggering server-side blocks."""
+    host = urllib.parse.urlparse(url).hostname
+    kwargs.setdefault("timeout", HTTP_TIMEOUT)
+
+    # Get or create per-host lock
+    with _host_rate_meta_lock:
+        if host not in _host_rate_locks:
+            _host_rate_locks[host] = threading.Lock()
+        host_lock = _host_rate_locks[host]
+
+    with host_lock:
+        # Enforce minimum delay between requests to the same host
+        now = time.time()
+        elapsed = now - _host_last_request.get(host, 0)
+        if elapsed < HOST_MIN_DELAY:
+            time.sleep(HOST_MIN_DELAY - elapsed)
+
+        response = session.get(url, **kwargs)
+        _host_last_request[host] = time.time()
+        return response
+
 # Per-club cache with metadata for delta updates
 CLUB_CACHE = {}  # {(club_id, week_offset): {"slots": [...], "last_updated": ts, "etag": str, "status": "fresh|stale|fetching"}}
 CACHE_TTL = 900   # 15 minutes - fresh
@@ -169,7 +197,7 @@ def scrape_club(club, week_offset):
         session.headers.update(HEADERS)
 
         index_url = club["base_url"] + "?_a=primopob.prenota_index"
-        session.get(index_url, timeout=HTTP_TIMEOUT)
+        _rate_limited_get(session, index_url)
 
         for group_name in club["groups"]:
             group_url = (
@@ -178,7 +206,7 @@ def scrape_club(club, week_offset):
                 + "&filter_raggruppo=" + urllib.parse.quote_plus(group_name)
                 + f"&filter_epoch={monday_epoch}"
             )
-            resp = session.get(group_url, headers={"Referer": index_url}, timeout=HTTP_TIMEOUT)
+            resp = _rate_limited_get(session, group_url, headers={"Referer": index_url})
             soup = BeautifulSoup(resp.text, "html.parser")
 
             # Discover courts and active selected court from navigation links
@@ -244,16 +272,15 @@ def scrape_club(club, week_offset):
             # Concurrently fetch remaining courts with the shared Keep-Alive session
             def fetch_court(item):
                 cname, cid, clean_name, court_badge, court_url = item
-                rc = session.get(court_url, headers={"Referer": index_url}, timeout=HTTP_TIMEOUT)
+                rc = _rate_limited_get(session, court_url, headers={"Referer": index_url})
                 sc = BeautifulSoup(rc.text, "html.parser")
                 return parse_slots_from_soup(sc, cname, cid, clean_name, court_badge, court_url)
 
             if courts_to_fetch:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(courts_to_fetch), 6)) as executor:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(courts_to_fetch), 3)) as executor:
                     for court_slots in executor.map(fetch_court, courts_to_fetch):
                         all_slots.extend(court_slots)
     except Exception as e:
-        logging.error(f"Errore scraping {club['name']} (week_offset={week_offset}): {e}")
         raise
     
     return all_slots, None  # etag not available from these sites
@@ -309,9 +336,11 @@ def scrape_all_clubs(week_offset=0, force=False):
                 store_club_data(club_item["id"], week_offset, slots, etag)
                 return slots
             except Exception as e:
-                logging.error(f"Errore scraping {club_item['name']}: {e}")
                 if is_cache_usable(club_item["id"], week_offset):
-                    return get_cached_club_slots(club_item["id"], week_offset) or []
+                    cached = get_cached_club_slots(club_item["id"], week_offset) or []
+                    logging.warning(f"⚠️ Scraping {club_item['name']} fallito, uso cache ({len(cached)} slot): {e}")
+                    return cached
+                logging.error(f"❌ Scraping {club_item['name']} fallito (nessuna cache): {e}")
                 return []
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(clubs_to_fetch_sync), 4)) as ex:
@@ -381,7 +410,7 @@ def refresh_club_async(club_id, week_offset):
         store_club_data(club_id, week_offset, slots, etag)
         logging.info(f"✅ [Auto-Refresh] Aggiornato {club['name']} (week {week_offset}) con {len(slots)} slot")
     except Exception as e:
-        logging.error(f"❌ [Auto-Refresh] Fallito per {club_id} (week {week_offset}): {e}")
+        logging.warning(f"⚠️ [Auto-Refresh] Fallito per {club['name']} (week {week_offset}): {e}")
         with CACHE_LOCK:
             key = get_club_cache_key(club_id, week_offset)
             if key in CLUB_CACHE and CLUB_CACHE[key].get("status") == "fetching":
