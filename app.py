@@ -611,7 +611,8 @@ def refresh_club_async(club_id, week_offset):
     except Exception as e:
         delay, attempts = mark_club_failed(club_id, week_offset, e)
         log_fn = logging.warning if attempts <= 2 else logging.info
-        log_fn(f"⚠️ [Auto-Refresh] {club['name']} (week {week_offset}) failed: {type(e).__name__} — retry in {delay}s (fail #{attempts})")
+        reason = f"{type(e).__name__}: {str(e).splitlines()[0][:140]}" if str(e) else type(e).__name__
+        log_fn(f"⚠️ [Auto-Refresh] {club['name']} (week {week_offset}) failed: {reason} — retry in {delay}s (fail #{attempts})")
 
 def get_cached_data(week_offset=0, force=False, allow_blocking=True):
     """Get data for a week, using cache. If force=True, re-scrape."""
