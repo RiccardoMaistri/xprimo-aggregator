@@ -99,3 +99,25 @@ python3 aggregator.py
 ```
 # xprimo-aggregator
 # xprimo-aggregator
+
+## Proxy di uscita per ATA (NAS)
+
+`ataprenota.it` blocca l'IP pubblico del server. Le richieste ATA passano quindi da un
+tinyproxy sul NAS di casa, raggiungibile via Tailscale. Gli altri circoli restano in diretta.
+
+Sul NAS (Docker + Tailscale):
+
+```bash
+git clone <repo> && cd xprimo-aggregator/nas-proxy
+./deploy.sh up      # rileva l'IP Tailscale, avvia il proxy e lo testa
+```
+
+Il proxy accetta solo client della tailnet e inoltra solo verso gli host in `nas-proxy/filter`.
+
+Sul server (anch'esso in Tailscale), nel `.env` di xprimo-aggregator:
+
+```bash
+ATA_PROXY=http://<ip-tailscale-nas>:8888
+```
+
+Senza `ATA_PROXY` lo scraping è diretto come prima. Lo stesso vale per ogni circolo: `<ID>_PROXY`.

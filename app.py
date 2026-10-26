@@ -112,6 +112,8 @@ FAILURE_MAX_DELAY = 900    # cap for exponential backoff (15 min)
 FETCH_STALE_AFTER = 90     # a "fetching" entry older than this is considered abandoned
 CACHE_LOCK = threading.RLock()
 WEEK_LAST_ACCESSED = {}  # {week_offset: timestamp}
+NIGHT_PAUSE_START = (23, 0)   # (hour, minute) Europe/Rome - background refresh paused from here...
+NIGHT_PAUSE_END = (6, 30)     # ...until here
 
 def get_club_cache_key(club_id, week_offset):
     return (club_id, week_offset)
@@ -699,11 +701,19 @@ def background_refresh_loop():
     logging.info("🚀 Background cache refresher worker started")
     while True:
         try:
+            # Nobody books at night: skip auto-refresh to keep request volume low
+            # and avoid getting banned. On-demand loads still scrape if stale.
+            now_rome = datetime.now(tz=ROME_TZ)
+            if (now_rome.hour, now_rome.minute) >= NIGHT_PAUSE_START or (now_rome.hour, now_rome.minute) < NIGHT_PAUSE_END:
+                time.sleep(60)
+                continue
+
             now_ts = time.time()
             with CACHE_LOCK:
                 active_weeks = {0}
                 for week_offset, last_access in list(WEEK_LAST_ACCESSED.items()):
-                    if now_ts - last_access < 3600:  # accessed within the last hour
+                    # Past weeks are never auto-refreshed: their slots can't be booked.
+                    if week_offset >= 0 and now_ts - last_access < 3600:  # accessed within the last hour
                         active_weeks.add(week_offset)
             
             for week_offset in active_weeks:
@@ -1452,7 +1462,8 @@ async function loadData(force = false, usePrefetch = true) {
         
         // Prefetch adjacent weeks in background
         if (!force) {
-            prefetchWeek(state.weekOffset - 1);
+            // Past weeks are not prefetched: they would keep the backend refreshing them
+            if (state.weekOffset > 0) prefetchWeek(state.weekOffset - 1);
             prefetchWeek(state.weekOffset + 1);
         }
 

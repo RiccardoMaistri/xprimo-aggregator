@@ -1,0 +1,10 @@
+services:
+  ata-egress:
+    build: .
+    container_name: ata-egress
+    restart: unless-stopped
+    # Host network so tinyproxy binds directly to the Tailscale IP and sees real client IPs
+    network_mode: host
+    volumes:
+      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
+      - ./filter:/etc/tinyproxy/filter:ro
