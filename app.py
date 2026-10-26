@@ -72,8 +72,9 @@ HEADERS = {
     "Accept-Language": "it-IT,it;q=0.9,en-US;q=0.8,en;q=0.7",
     "Upgrade-Insecure-Requests": "1",
 }
-# (connect_timeout, read_timeout) - fail-fast on unreachable host (4s) to avoid client freeze
-HTTP_TIMEOUT = (4, 10)
+# (connect_timeout, read_timeout) - generous because visitors are served cached data while
+# scrapes run in background; a slow club (Trento can take 10s+) should succeed, not fail.
+HTTP_TIMEOUT = (10, 20)
 # No automatic retries: a dead host must fail once, then the circuit breaker
 # below reopens it with exponential backoff instead of stalling every page load.
 HTTP_RETRIES = 0
