@@ -286,6 +286,11 @@ def scrape_club(club, week_offset):
         session.mount("https://", adapter)
         session.mount("http://", adapter)
         session.headers.update(HEADERS)
+        # Optional per-club egress proxy (e.g. ATA_PROXY=http://user:pass@host:port) for
+        # sites that block the server's public IP.
+        proxy = os.environ.get(f"{club['id'].upper()}_PROXY")
+        if proxy:
+            session.proxies = {"http": proxy, "https": proxy}
 
         index_url = club["base_url"] + "?_a=primopob.prenota_index"
         _rate_limited_get(session, index_url)

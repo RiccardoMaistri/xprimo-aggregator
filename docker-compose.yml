@@ -7,6 +7,8 @@ services:
       - "127.0.0.1:9092:8080"
     environment:
       - TZ=Europe/Rome
+      # ataprenota.it blocks the server's public IP; route ATA through an external proxy.
+      - ATA_PROXY=${ATA_PROXY:-}
     networks:
       proxy:
         aliases:
