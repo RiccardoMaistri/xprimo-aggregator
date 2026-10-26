@@ -10,4 +10,5 @@ docker-compose*.yml
 venv/
 .venv/
 *.log
-*.piddata/
+*.pid
+data/
