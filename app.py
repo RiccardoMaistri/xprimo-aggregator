@@ -126,13 +126,18 @@ def is_cache_fresh(club_id, week_offset):
         return age < CACHE_TTL
 
 def is_cache_usable(club_id, week_offset):
-    """Cache is usable if fresh or within stale window (serving never blocks on backoff)."""
+    """Cache is usable if fresh or within stale window, OR if club is in failure backoff (serve stale data to avoid zero campi)."""
     key = get_club_cache_key(club_id, week_offset)
     with CACHE_LOCK:
         entry = CLUB_CACHE.get(key)
         if not entry:
             return False
         age = time.time() - entry.get("last_updated", 0)
+        retry_after = entry.get("retry_after", 0)
+        now = time.time()
+        # If club is in exponential backoff (retry_in future), serve stale data if available
+        if retry_after > now and entry.get("slots"):
+            return True
         return age < STALE_TTL and bool(entry.get("slots"))
 
 def claim_club_fetch(club_id, week_offset, force=False):
@@ -190,7 +195,12 @@ def mark_club_failed(club_id, week_offset, error):
         entry["fail_count"] = fail_count
         entry["retry_after"] = now + delay
         entry["last_error"] = str(error)[:200]
-        entry["status"] = "stale" if entry.get("slots") else "error"
+        # Preserve "stale" status if there are existing slots; only set to "error" if no slots at all
+        # This ensures that even during backoff, previously-cached data can be served
+        if entry.get("slots"):
+            entry["status"] = "stale"
+        else:
+            entry["status"] = "error"
     return delay, fail_count
 
 def store_club_data(club_id, week_offset, slots, etag=None):
