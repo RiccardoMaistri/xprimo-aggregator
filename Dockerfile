@@ -19,7 +19,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY app.py .
 
 # Non-root user
-RUN adduser -D -u 1000 appuser && chown -R appuser:appuser /app
+RUN adduser -D -u 1000 appuser && mkdir -p /app/data && chown -R appuser:appuser /app
 USER appuser
 
 EXPOSE 8080

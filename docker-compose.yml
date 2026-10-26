@@ -9,6 +9,9 @@ services:
       - TZ=Europe/Rome
       # ataprenota.it blocks the server's public IP; route ATA through an external proxy.
       - ATA_PROXY=${ATA_PROXY:-}
+    volumes:
+      # Scraped-data cache survives redeploys (see CACHE_FILE in app.py)
+      - cache-data:/app/data
     networks:
       proxy:
         aliases:
@@ -24,3 +27,6 @@ networks:
   proxy:
     name: proxy-net
     external: true
+
+volumes:
+  cache-data:

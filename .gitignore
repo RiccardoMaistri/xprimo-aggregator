@@ -5,3 +5,4 @@ venv/
 *.log
 analytics.json
 analytics.json.tmp
+data/
