@@ -11,6 +11,7 @@ import http.server
 import json
 import logging
 import os
+import random
 import re
 import socketserver
 import sys
@@ -64,8 +65,12 @@ CLUBS = [
     }
 ]
 
+# Full browser-like header set: a bare User-Agent is an easy bot fingerprint
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "it-IT,it;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Upgrade-Insecure-Requests": "1",
 }
 # (connect_timeout, read_timeout) - fail-fast on unreachable host (4s) to avoid client freeze
 HTTP_TIMEOUT = (4, 10)
@@ -74,7 +79,10 @@ HTTP_TIMEOUT = (4, 10)
 HTTP_RETRIES = 0
 
 # Per-host rate limiter: avoid hammering target servers with burst requests
-HOST_MIN_DELAY = 0.3  # minimum seconds between consecutive requests to the same host
+# Randomized gap between consecutive requests to the same host: fixed sub-second
+# intervals are a clear bot signature.
+HOST_MIN_DELAY = 0.5     # minimum seconds between requests to the same host
+HOST_DELAY_JITTER = 1.0  # plus a random 0..JITTER seconds
 _host_rate_locks = {}   # {hostname: threading.Lock()}
 _host_last_request = {} # {hostname: float timestamp}
 _host_rate_meta_lock = threading.Lock()  # protects the above dicts
@@ -94,8 +102,9 @@ def _rate_limited_get(session, url, **kwargs):
         # Enforce minimum delay between requests to the same host
         now = time.time()
         elapsed = now - _host_last_request.get(host, 0)
-        if elapsed < HOST_MIN_DELAY:
-            time.sleep(HOST_MIN_DELAY - elapsed)
+        delay = HOST_MIN_DELAY + random.uniform(0, HOST_DELAY_JITTER)
+        if elapsed < delay:
+            time.sleep(delay - elapsed)
 
         response = session.get(url, **kwargs)
         _host_last_request[host] = time.time()
@@ -113,7 +122,7 @@ FETCH_STALE_AFTER = 90     # a "fetching" entry older than this is considered ab
 CACHE_LOCK = threading.RLock()
 WEEK_LAST_ACCESSED = {}  # {week_offset: timestamp}
 NIGHT_PAUSE_START = (23, 0)   # (hour, minute) Europe/Rome - background refresh paused from here...
-NIGHT_PAUSE_END = (6, 30)     # ...until here
+NIGHT_PAUSE_END = (8, 0)      # ...until here
 
 def get_club_cache_key(club_id, week_offset):
     return (club_id, week_offset)
@@ -367,17 +376,11 @@ def scrape_club(club, week_offset):
                 else:
                     courts_to_fetch.append((cname, cid, clean_name, court_badge, court_url))
 
-            # Concurrently fetch remaining courts with the shared Keep-Alive session
-            def fetch_court(item):
-                cname, cid, clean_name, court_badge, court_url = item
-                rc = _rate_limited_get(session, court_url, headers={"Referer": index_url})
+            # Fetch remaining courts one at a time, like a person clicking through them
+            for cname, cid, clean_name, court_badge, court_url in courts_to_fetch:
+                rc = _rate_limited_get(session, court_url, headers={"Referer": group_url})
                 sc = BeautifulSoup(rc.text, "html.parser")
-                return parse_slots_from_soup(sc, cname, cid, clean_name, court_badge, court_url)
-
-            if courts_to_fetch:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(courts_to_fetch), 3)) as executor:
-                    for court_slots in executor.map(fetch_court, courts_to_fetch):
-                        all_slots.extend(court_slots)
+                all_slots.extend(parse_slots_from_soup(sc, cname, cid, clean_name, court_badge, court_url))
     except Exception as e:
         raise
     
