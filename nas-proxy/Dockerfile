@@ -1,5 +1,5 @@
 # Egress proxy for sites that block the server's IP (see README.md)
-FROM alpine:3.20
+FROM alpine:3.24
 
 RUN apk add --no-cache tinyproxy
 
