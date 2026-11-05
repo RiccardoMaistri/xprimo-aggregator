@@ -1,5 +1,5 @@
 # Minimal Dockerfile for xPrimo Aggregator
-FROM python:3.12-alpine
+FROM python:3.15-alpine
 
 # Install runtime deps only (no build tools needed for pure-Python wheels)
 RUN apk add --no-cache \
