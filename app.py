@@ -62,6 +62,14 @@ CLUBS = [
         "color": "#a855f7", # purple
         "base_url": "https://primo.gsargentario.it/it/prenota/",
         "groups": ["2. tennis Lavis"]
+    },
+    {
+        "id": "levico",
+        "name": "Tennis Levico",
+        "short": "Levico",
+        "color": "#f43f5e", # rose
+        "base_url": "https://primo.tennislevico.it/it/prenota/",
+        "groups": ["TENNIS"]
     }
 ]
 

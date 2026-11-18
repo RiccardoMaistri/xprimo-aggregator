@@ -34,6 +34,11 @@ CLUBS = [
         "name": "Argentario (Lavis)",
         "base_url": "https://primo.gsargentario.it/it/prenota/",
         "groups": ["2. tennis Lavis"]
+    },
+    {
+        "name": "Tennis Levico",
+        "base_url": "https://primo.tennislevico.it/it/prenota/",
+        "groups": ["TENNIS"]
     }
 ]
 

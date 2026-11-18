@@ -54,6 +54,7 @@ Nell'endpoint `_a=primopob.prenota_week`:
 | **Tennis Club Trento** | `https://www.prenotatennistrento.it/it/prenota/` | `Tennis p.za Venezia` | 2014 (C1), 2016 (C2), 2017 (C3), 2018 (C4) |
 | **Argentario - Cognola** | `https://primo.gsargentario.it/it/prenota/` | `1. tennis Cognola` | 1 (C1), 2 (C2), 3 (C3 Scoperto), 20 (C4) |
 | **Argentario - Lavis** | `https://primo.gsargentario.it/it/prenota/` | `2. tennis Lavis` | 474278 (C5 Coperto), 474279 (C6 Coperto) |
+| **Tennis Levico** | `https://primo.tennislevico.it/it/prenota/` | `TENNIS` |  |
 
 ---
 
