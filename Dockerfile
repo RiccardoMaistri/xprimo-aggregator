@@ -15,6 +15,14 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+# primo.tennislevico.it serves only its leaf certificate (missing intermediate).
+# Add the ZeroSSL ECC intermediate + its Sectigo E46 root so strict clients
+# (OpenSSL in the container) can build a trusted chain. Other clubs are unaffected.
+COPY certs/*.crt /usr/local/share/ca-certificates/
+RUN update-ca-certificates
+# requests uses certifi by default; make it use the system store with the extra CAs.
+ENV REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
+
 # Copy application
 COPY app.py .
 
