@@ -55,7 +55,7 @@ Nell'endpoint `_a=primopob.prenota_week`:
 | **Argentario - Cognola** | `https://primo.gsargentario.it/it/prenota/` | `1. tennis Cognola` | 1 (C1), 2 (C2), 3 (C3 Scoperto), 20 (C4) |
 | **Argentario - Lavis** | `https://primo.gsargentario.it/it/prenota/` | `2. tennis Lavis` | 474278 (C5 Coperto), 474279 (C6 Coperto) |
 | **Tennis Levico** | `https://primo.tennislevico.it/it/prenota/` | `TENNIS` |  |
-| **CT Pergine** | `https://ctpergine.prenotatennis.it/it/prenota/` | `Tennis` |  |
+| **CT Pergine** | `https://ctpergine.prenotatennis.it/it/prenota/` | `Tennis` | 1 (Tennis 1), 2 (Tennis 2), 3 (Tennis 3), 4 (Tennis 4) |
 
 Per ATA vengono scaricati entrambi i raggruppamenti (`Campi all'aperto` e `Campi Indoor`).
 Poiché i nomi dei campi sono soltanto "Campo 01", "Campo 08", ecc., ogni slot riceve
