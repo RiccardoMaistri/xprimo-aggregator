@@ -70,6 +70,14 @@ CLUBS = [
         "color": "#f43f5e", # rose
         "base_url": "https://primo.tennislevico.it/it/prenota/",
         "groups": ["TENNIS"]
+    },
+    {
+        "id": "pergine",
+        "name": "CT Pergine",
+        "short": "Pergine",
+        "color": "#6366f1", # indigo
+        "base_url": "https://ctpergine.prenotatennis.it/it/prenota/",
+        "groups": ["Tennis"]
     }
 ]
 
@@ -278,6 +286,17 @@ def load_cache_from_disk():
             week_offset = round((int(monday_epoch) - current_monday) / WEEK_SECONDS)
             if week_offset < 0:
                 continue
+            # Cache scritta prima che esistesse il campo "surface" (o con il vecchio
+            # badge "All'aperto"): la normalizziamo qui, senza attendere un refresh.
+            for slot in data["slots"]:
+                surface = slot.get("surface") or surface_from_group(slot.get("group"))
+                slot["surface"] = surface
+                detail = slot.get("court_detail") or ""
+                if any(w in detail.lower() for w in ("aperto", "scopert", "indoor")):
+                    detail = ""
+                if not detail:
+                    detail = surface_badge(surface)
+                slot["court_detail"] = detail
             CLUB_CACHE[get_club_cache_key(club_id, week_offset)] = {
                 "slots": data["slots"],
                 "last_updated": data["last_updated"],
@@ -318,25 +337,52 @@ def get_cache_health(week_offset=0, now=None):
             })
     return out
 
-def clean_court_name(raw_name):
+# Superficie dei campi, dedotta dal raggruppamento ATA (es. "Campi all'aperto"
+# vs "Campi Indoor") quando il nome del campo da solo non è sufficiente.
+SURFACE_LABELS = {"outdoor": "", "indoor": "Coperto"}
+
+def surface_badge(surface):
+    """Solo i campi coperti mostrano un badge; all'aperto non mostra nulla."""
+    label = SURFACE_LABELS.get(surface)
+    return f" • {label}" if label else ""
+
+def surface_from_group(group_name):
+    if not group_name:
+        return None
+    g = group_name.lower()
+    if "indoor" in g or "copert" in g:
+        return "indoor"
+    if "aperto" in g or "scopert" in g or "outdoor" in g:
+        return "outdoor"
+    return None
+
+def clean_court_name(raw_name, group_name=None):
     """
     Rende il nome del campo pulito e leggibile senza abbreviazioni criptiche:
     'Campo 01' -> 'Campo 1'
     'Campo 2 tennis' -> 'Campo 2'
-    'Campo 3 tennis Scoperto' -> 'Campo 3 (Est)'
-    'Campo 5 tennis Coperto' -> 'Campo 5 (Cop)'
+    'Campo 3 tennis Scoperto' -> 'Campo 3' (nessun badge)
+    'Campo 5 tennis Coperto' -> 'Campo 5' + badge Coperto
+
+    Restituisce (nome, badge, superficie) dove superficie è 'outdoor',
+    'indoor' o None. Solo 'indoor' produce un badge visibile ("Coperto").
+    Per ATA i nomi sono solo 'Campo 01': la superficie arriva quindi dal
+    raggruppamento (filter_raggruppo).
     """
     m = re.search(r"(\d+)", raw_name)
     num = m.group(1).lstrip("0") if m else ""
     base = f"Campo {num}" if num else raw_name
-    
-    extra = ""
+
+    surface = None
     lower = raw_name.lower()
-    if "scopert" in lower:
-        extra = " • All'aperto"
+    if "scopert" in lower or "aperto" in lower:
+        surface = "outdoor"
     elif "copert" in lower or "indoor" in lower:
-        extra = " • Coperto"
-    return base, extra
+        surface = "indoor"
+
+    if surface is None:
+        surface = surface_from_group(group_name)
+    return base, surface_badge(surface), surface
 
 def get_week_monday_epoch(week_offset=0):
     now = datetime.now(tz=ROME_TZ)
@@ -381,7 +427,7 @@ def scrape_club(club, week_offset):
             soup = BeautifulSoup(resp.text, "html.parser")
 
             # Discover courts and active selected court from navigation links
-            courts = []  # list of (cname, cid, clean_name, court_badge)
+            courts = []  # list of (cname, cid, clean_name, court_badge, surface)
             active_cid = None
             for a in soup.find_all("a"):
                 href = a.get("href", "")
@@ -390,15 +436,15 @@ def scrape_club(club, week_offset):
                     cid = qs.get("filter_pcampo_id", [None])[0]
                     cname = a.get_text(strip=True)
                     if cid:
-                        clean_name, court_badge = clean_court_name(cname)
-                        courts.append((cname, cid, clean_name, court_badge))
+                        clean_name, court_badge, surface = clean_court_name(cname, group_name)
+                        courts.append((cname, cid, clean_name, court_badge, surface))
                         if "selected" in a.get("class", []):
                             active_cid = cid
 
             if not courts:
                 continue
 
-            def parse_slots_from_soup(sc, cname, cid, clean_name, court_badge, court_url):
+            def parse_slots_from_soup(sc, cname, cid, clean_name, court_badge, surface, court_url):
                 court_slots = []
                 for col in sc.find_all("td", class_="cal_td"):
                     dow = col.find("div", class_="cal_dow")
@@ -419,6 +465,7 @@ def scrape_club(club, week_offset):
                             "group": group_name,
                             "court": clean_name,
                             "court_detail": court_badge,
+                            "surface": surface,
                             "court_full": cname,
                             "court_id": cid,
                             "day": day_text,
@@ -430,21 +477,21 @@ def scrape_club(club, week_offset):
 
             # If the group response already rendered the active court's calendar, parse it directly (saves 1 HTTP call)
             courts_to_fetch = []
-            for cname, cid, clean_name, court_badge in courts:
+            for cname, cid, clean_name, court_badge, surface in courts:
                 court_url = (
                     club["base_url"]
                     + f"?_a=primopob.prenota_week&filter_pcampo_id={cid}&filter_epoch={monday_epoch}"
                 )
                 if cid == active_cid:
-                    all_slots.extend(parse_slots_from_soup(soup, cname, cid, clean_name, court_badge, court_url))
+                    all_slots.extend(parse_slots_from_soup(soup, cname, cid, clean_name, court_badge, surface, court_url))
                 else:
-                    courts_to_fetch.append((cname, cid, clean_name, court_badge, court_url))
+                    courts_to_fetch.append((cname, cid, clean_name, court_badge, surface, court_url))
 
             # Fetch remaining courts one at a time, like a person clicking through them
-            for cname, cid, clean_name, court_badge, court_url in courts_to_fetch:
+            for cname, cid, clean_name, court_badge, surface, court_url in courts_to_fetch:
                 rc = _rate_limited_get(session, court_url, headers={"Referer": group_url})
                 sc = BeautifulSoup(rc.text, "html.parser")
-                all_slots.extend(parse_slots_from_soup(sc, cname, cid, clean_name, court_badge, court_url))
+                all_slots.extend(parse_slots_from_soup(sc, cname, cid, clean_name, court_badge, surface, court_url))
     except Exception as e:
         raise
     
@@ -1131,6 +1178,10 @@ HTML_PAGE = """<!DOCTYPE html>
             font-size: 0.68rem;
             color: var(--text-dim);
         }
+        /* Solo i campi coperti hanno un badge, in azzurro */
+        .slot-court-detail.surface-indoor {
+            color: #7dd3fc;
+        }
 
         .empty-day {
             text-align: center;
@@ -1743,7 +1794,7 @@ function renderColumns() {
                     </div>
                     <div class="slot-bottom">
                         <span class="slot-court-name">${s.court}</span>
-                        <span class="slot-court-detail">${s.court_detail}</span>
+                        <span class="slot-court-detail${s.surface && s.court_detail ? ' surface-' + s.surface : ''}">${s.court_detail}</span>
                     </div>
                 </a>`;
             }

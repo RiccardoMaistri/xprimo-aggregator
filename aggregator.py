@@ -39,12 +39,28 @@ CLUBS = [
         "name": "Tennis Levico",
         "base_url": "https://primo.tennislevico.it/it/prenota/",
         "groups": ["TENNIS"]
+    },
+    {
+        "name": "CT Pergine",
+        "base_url": "https://ctpergine.prenotatennis.it/it/prenota/",
+        "groups": ["Tennis"]
     }
 ]
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 }
+
+def surface_from_group(group_name):
+    """Distingue i campi all'aperto da quelli indoor in base al raggruppamento ATA."""
+    if not group_name:
+        return None
+    g = group_name.lower()
+    if "indoor" in g or "copert" in g:
+        return "indoor"
+    if "aperto" in g or "scopert" in g or "outdoor" in g:
+        return "outdoor"
+    return None
 
 def parse_slots_from_soup(soup, club, group_name, cname, cid, court_url):
     slots = []
@@ -62,6 +78,7 @@ def parse_slots_from_soup(soup, club, group_name, cname, cid, court_url):
             slots.append({
                 "club": club["name"],
                 "group": group_name,
+                "surface": surface_from_group(group_name),
                 "court": cname,
                 "court_id": cid,
                 "day": day_text,
