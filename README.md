@@ -128,3 +128,12 @@ ATA_PROXY=http://<ip-tailscale-nas>:8888
 ```
 
 Senza `ATA_PROXY` lo scraping è diretto come prima. Lo stesso vale per ogni circolo: `<ID>_PROXY`.
+
+The same proxy also serves InCampo (score-keeper): the FITP API answers the server's IP with
+empty data (`[]`), so the FITP hosts are in `nas-proxy/filter`. In score-keeper's `.env`:
+
+```bash
+FITP_PROXY=http://<ip-tailscale-nas>:8888
+```
+
+After changing `filter`, on the NAS: `./deploy.sh restart`.
